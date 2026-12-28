@@ -7,11 +7,11 @@ inputs:
     required: false
     default: 'plan.json'
   github-token:
-    description: 'GitHub Token for posting comments'
+    description: 'GitHub token for posting PR comments, looking up the latest finfocus release, and installing plugins via `finfocus plugin install` (avoiding unauthenticated GitHub API rate limits). Passed as GITHUB_TOKEN only to `finfocus plugin install`, and only when the workflow has not already set GITHUB_TOKEN.'
     required: false
     default: ${{ github.token }}
   finfocus-version:
-    description: 'Version of finfocus to install. Tested against v0.4.0 and latest. "latest" resolves to the newest stable CLI release (v<major>.<minor>.<patch>), excluding plugin releases (kubernetes-*, jev-*), prerelease, and draft tags. May include breaking changes; pin a version for a stable target.'
+    description: 'Version of finfocus to install. Requires v0.5.0 or later; an older version fails the step. Tested against v0.5.0 and latest. "latest" resolves to the newest stable CLI release (v<major>.<minor>.<patch>), excluding plugin releases (kubernetes-*, scorer-*), prerelease, and draft tags. May include breaking changes; pin a version for a stable target.'
     required: false
     default: 'latest'
   install-plugins:
@@ -19,21 +19,33 @@ inputs:
     required: false
     default: ''
   behavior-on-error:
-    description: 'Behavior when an error occurs (fail, warn, silent)'
+    description: 'What to do when the action hits an error: fail the job, warn, or log it (fail, warn, silent). Any other value is reported as a warning and behaves as fail. A guardrail breach (fail-on-cost-increase, fail-on-budget-breach, fail-on-carbon-increase) always fails the job, and so does an error that stops the run before a set guardrail is checked.'
     required: false
     default: 'fail'
   post-comment:
     description: 'Whether to post a comment to the PR (true/false)'
     required: false
     default: 'true'
+  comment-tag:
+    description: 'Give this job its own PR comment, labeled with the tag, instead of the one comment all untagged jobs share. Letters, digits, dots, underscores and hyphens, up to 64 characters. Use one tag per job.'
+    required: false
+    default: ''
   fail-on-cost-increase:
     description: 'Threshold string (e.g., "100USD") to fail if the projected cost diff exceeds that amount. Compared locally. Does not enforce budget-amount.'
     required: false
     default: ''
   fail-on-budget-breach:
-    description: 'If true, fail the job when the projected cost exceeds budget-amount. Runs finfocus cost projected --exit-on-threshold --exit-code 10. Requires budget-amount.'
+    description: 'If true, fail the job when finfocus reports any budget-alerts entry exceeded. With the default alerts that is the projected monthly cost reaching budget-amount. Runs finfocus cost projected --exit-on-threshold --exit-code 10 and logs the finfocus BUDGET STATUS block on a breach. Without budget-amount, it checks the plugin budgets that overview returns (projected monthly cost against each budget-alerts entry). Requires budget-amount or an installed plugin budget.'
     required: false
     default: 'false'
+  bypass-label:
+    description: 'PR label name that bypasses fail-on-cost-increase, fail-on-budget-breach, and fail-on-carbon-increase gates when applied by a human user with at least bypass-min-permission. A push needs a new approval: apply the label again. Empty disables bypasses.'
+    required: false
+    default: ''
+  bypass-min-permission:
+    description: 'Minimum repository permission required for the user who applied bypass-label: triage, write, maintain, or admin.'
+    required: false
+    default: 'write'
   analyzer-mode:
     description: 'If true, sets up environment for pulumi preview to use as analyzer'
     required: false
@@ -51,19 +63,63 @@ inputs:
     required: false
     default: 'error'
   debug:
-    description: 'If true, enables detailed debug logging for the action itself'
+    description: 'If true, enables detailed debug logging for the action itself. The action never prints the input file (plan or state); finfocus command output is logged as finfocus wrote it.'
     required: false
     default: 'false'
   include-actual-costs:
     description: 'Include actual/historical costs in PR comment (true/false)'
     required: false
     default: 'false'
+  include-anomalies:
+    description: 'Include a Cost Anomalies section from `finfocus cost anomalies --output json` (finfocus v0.5.4+). Below v0.5.4, logs one warning and skips.'
+    required: false
+    default: 'false'
+  anomaly-daily-backfill:
+    description: 'Backfill a fresh run-scoped daily cost store with `finfocus cost history collect-daily` before running cost anomalies (finfocus v0.5.5+). Requires pulumi-state-json. Below v0.5.5, warns and runs drift-only anomalies.'
+    required: false
+    default: 'false'
+  drift-report:
+    description: 'Write a scheduled/push/workflow_dispatch drift report to $GITHUB_STEP_SUMMARY and optionally upsert one tracking issue. Requires state-only: true and pulumi-state-json. Ignored on pull request events.'
+    required: false
+    default: 'false'
+  drift-report-key:
+    description: 'Key naming the drift report tracking issue. When empty, uses pulumi-stack, else the stack in pulumi-state-json, else default.'
+    required: false
+    default: ''
+  drift-report-label:
+    description: 'GitHub label applied to the drift report tracking issue.'
+    required: false
+    default: 'finfocus-drift-report'
+  drift-report-issue:
+    description: 'Whether to create or update the drift report tracking issue (true/false). When false, writes only the step summary.'
+    required: false
+    default: 'true'
   actual-costs-period:
     description: 'Time period for actual costs: 7d, 30d, mtd (month-to-date), or custom YYYY-MM-DD'
     required: false
     default: '7d'
   pulumi-state-json:
     description: 'Path to Pulumi state JSON for state-based cost estimation'
+    required: false
+    default: ''
+  terraform-plan-json:
+    description: 'Path to the JSON of a saved Terraform or OpenTofu plan (terraform show -json tfplan, or tofu show -json tfplan), priced with finfocus cost projected --terraform-plan. Not the binary plan file. Needs finfocus v0.5.4 or later. Mutually exclusive with terraform-state; cannot be used with analyzer-mode or state-only.'
+    required: false
+    default: ''
+  push-costs:
+    description: 'If true, run finfocus cost push instead of analyzing a plan: publish the projected and month-to-date costs of the deployed Pulumi Cloud stack as stack tags (finfocus:projected, finfocus:mtd, finfocus:unpriced) and a finfocus-cost annotation. For post-deploy or scheduled workflows, not pull requests. Needs finfocus v0.5.12 or later, the Pulumi project in pulumi-project-dir, and PULUMI_ACCESS_TOKEN with stack write permission. Cannot be used with analyzer-mode, state-only, terraform-plan-json, terraform-state or generate-artifact.'
+    required: false
+    default: 'false'
+  push-dry-run:
+    description: 'If true, push-costs reports the tags and annotation it would write without writing them (finfocus cost push --dry-run).'
+    required: false
+    default: 'false'
+  pulumi-stack:
+    description: 'Stack for push-costs (finfocus cost push --stack) or anomaly-daily-backfill (cost history collect-daily --stack). For push-costs, empty uses the stack selected in the Pulumi project; for anomaly-daily-backfill, empty reads the first URN from pulumi-state-json.'
+    required: false
+    default: ''
+  pulumi-project-dir:
+    description: 'Directory holding the Pulumi project (Pulumi.yaml) for push-costs. finfocus cost push runs there. Empty uses the workspace directory.'
     required: false
     default: ''
   terraform-state:
@@ -87,11 +143,11 @@ inputs:
     required: false
     default: 'true'
   fail-on-carbon-increase:
-    description: 'Threshold (e.g., "10%", "10kg") to fail if the carbon footprint increases. Skipped when finfocus does not report a carbon diff. The comment omits Carbon Change in that case.'
+    description: 'Threshold (e.g., "10%", "10kg") to fail if the carbon footprint increases. Requires finfocus v0.5.16 or later to compute a carbon diff from beforeSustainability; older versions skip the check with a warning and omit Carbon Change from the comment.'
     required: false
     default: ''
   budget-amount:
-    description: 'Budget amount for cost tracking (e.g., 1000). Merged as cost.budgets.global into ~/.finfocus/config.hujson (or $FINFOCUS_HOME). The job fails on a breach only when fail-on-budget-breach is true.'
+    description: 'Budget amount for cost tracking (e.g., 1000). Merged as cost.budgets.global into ~/.finfocus/config.hujson (or $FINFOCUS_HOME). When unset, the budgets that installed plugins return are shown and checked instead. The job fails on a breach only when fail-on-budget-breach is true.'
     required: false
     default: ''
   budget-currency:
@@ -103,9 +159,13 @@ inputs:
     required: false
     default: 'monthly'
   budget-alerts:
-    description: 'Budget alerts in JSON format: [{"threshold": 80, "type": "actual"}, {"threshold": 100, "type": "forecasted"}]'
+    description: 'Budget alerts in JSON format, for example [{"threshold": 80, "type": "actual"}]. Default: [{"threshold": 100, "type": "actual"}]. With fail-on-budget-breach, every entry is a fail condition. finfocus before v0.5.11 evaluates "forecasted" alerts from the day of the month, so they can fail a plan that is under budget.'
     required: false
     default: ''
+  budget-scope:
+    description: 'Which monthly total fail-on-budget-breach compares budgets against: plan (default, only the resources the plan changes) or stack (the whole Pulumi stack after the change, unchanged deployed resources included). Requires a Pulumi stack total; fails if the stack state was not read or has mixed currencies. With stack, a no-change plan fails when the stack is already over budget.'
+    required: false
+    default: 'plan'
   estimate-spec:
     description: 'JSON spec for a single-resource what-if cost estimate via `finfocus cost estimate`, e.g. {"provider":"aws","resource_type":"aws:ec2/instance:Instance","properties":{"instanceType":"m5.large"},"region":"us-east-1"}. Empty disables the feature. Tested against finfocus v0.4.0.'
     required: false
@@ -131,7 +191,7 @@ inputs:
     required: false
     default: ''
   enable-jev-scoring:
-    description: 'Opt in to Jev recommendation scoring (finfocus v0.4.0+). Writes scoring.enabled and scoring.plugin jev. Requires the jev plugin and a TYPESAFE_API_KEY environment variable. Scores are shown in the comment; they do not dismiss recommendations.'
+    description: 'Opt in to recommendation scoring with the scorer plugin. Writes scoring.enabled and scoring.plugin scorer. Add scorer to install-plugins and set a SCORER_API_KEY environment variable. The deprecated jev plugin is not used. Scores are shown in the comment; they do not dismiss recommendations.'
     required: false
     default: 'false'
   include-dismissed-recommendations:
@@ -191,21 +251,32 @@ inputs:
     required: false
     default: 'json'
   include-forecast:
-    description: 'Add a cost forecast section. With no historical cost series the growth rate is 0 and the forecast holds the current monthly total.'
+    description: 'Add a cost forecast section using `finfocus cost forecast` (v0.4.5+). Older CLIs fall back to holding the current monthly total.'
     required: false
     default: 'false'
   forecast-months:
     description: 'Months ahead for the forecast, from 1 to 12.'
     required: false
     default: '3'
+  lifecycle-warning-days:
+    description: 'Days ahead to warn about support lifecycle changes in the PR comment. Zero shows current warnings only.'
+    required: false
+    default: '90'
+  forecast-growth-rate:
+    description: 'Monthly growth rate fraction (e.g., 0.05 for 5%) passed to `finfocus cost forecast --growth-rate`. Each pricing plugin chooses how the rate applies. Ignored on fallback.'
+    required: false
+    default: ''
   growth-model:
-    description: 'Forecast model: linear, exponential, or average. Unused while the growth rate is 0.'
+    description: 'Deprecated and ignored; set forecast-growth-rate instead. Each pricing plugin determines its own growth type.'
     required: false
     default: 'linear'
 outputs:
   total-monthly-cost:
     description: 'The absolute projected monthly cost'
     value: ${{ steps.run.outputs.total-monthly-cost }}
+  stack-monthly-cost:
+    description: 'The projected monthly cost of the whole Pulumi stack after the change, unchanged deployed resources included. Set only when finfocus v0.5.3+ read the stack state'
+    value: ${{ steps.run.outputs.stack-monthly-cost }}
   cost-diff:
     description: 'The difference in cost compared to the base state'
     value: ${{ steps.run.outputs.cost-diff }}
@@ -222,10 +293,10 @@ outputs:
     description: 'Resource count in the projected report, before the comment cap.'
     value: ${{ steps.run.outputs.total-resources }}
   monthly-growth-rate:
-    description: 'Monthly growth rate used by the forecast. 0 when no cost history is available.'
+    description: 'Monthly growth rate passed to finfocus cost forecast (forecast-growth-rate), or 0 when unset or falling back.'
     value: ${{ steps.run.outputs.monthly-growth-rate }}
   forecast-monthly:
-    description: 'Projected monthly cost at forecast-months. Equals the current total when the growth rate is 0.'
+    description: 'Projected monthly cost at forecast-months from the finfocus forecast series (or the current total on fallback).'
     value: ${{ steps.run.outputs.forecast-monthly }}
   policy-pack-path:
     description: 'Path to the set up policy pack directory'
@@ -236,6 +307,12 @@ outputs:
   actual-cost-period:
     description: 'The date range for actual costs (e.g., 2025-01-01 to 2025-01-07)'
     value: ${{ steps.run.outputs.actual-cost-period }}
+  anomaly-count:
+    description: 'Number of cost anomalies reported by finfocus cost anomalies'
+    value: ${{ steps.run.outputs.anomaly-count }}
+  anomalies-considered:
+    description: 'Number of resources considered by finfocus cost anomalies'
+    value: ${{ steps.run.outputs.anomalies-considered }}
   total-savings:
     description: 'Total potential monthly savings from recommendations'
     value: ${{ steps.run.outputs.total-savings }}
@@ -243,13 +320,16 @@ outputs:
     description: 'Total number of cost recommendations found'
     value: ${{ steps.run.outputs.recommendation-count }}
   total-carbon-footprint:
-    description: 'Total estimated CO2 emissions (kgCO2e/month)'
+    description: 'Total estimated CO2 emissions for the resources the plan changes (kgCO2e/month)'
     value: ${{ steps.run.outputs.total-carbon-footprint }}
+  stack-carbon-footprint:
+    description: 'Total estimated CO2 emissions for the whole Pulumi stack after the change, unchanged deployed resources included (kgCO2e/month). Set only when finfocus v0.5.3+ read the stack state'
+    value: ${{ steps.run.outputs.stack-carbon-footprint }}
   carbon-intensity:
-    description: 'Carbon intensity per dollar spent (gCO2e/USD)'
+    description: 'Carbon intensity per dollar spent (gCO2e/USD), following the displayed stack or plan total'
     value: ${{ steps.run.outputs.carbon-intensity }}
   budget-spent:
-    description: 'Current budget spend amount'
+    description: 'Projected monthly cost compared with the budget'
     value: ${{ steps.run.outputs.budget-spent }}
   budget-remaining:
     description: 'Remaining budget amount'
@@ -257,6 +337,9 @@ outputs:
   budget-percent-used:
     description: 'Percentage of budget used'
     value: ${{ steps.run.outputs.budget-percent-used }}
+  budget-source:
+    description: 'Where the compared budget came from when budget-amount is unset: "from plugin: <name>" or "from config". Empty when budget-amount is set or no plugin budget is returned'
+    value: ${{ steps.run.outputs.budget-source }}
   unpriced-resource-count:
     description: 'Number of resources that could not be priced'
     value: ${{ steps.run.outputs.unpriced-resource-count }}
@@ -266,6 +349,24 @@ outputs:
   state-projected-monthly:
     description: 'Projected monthly cost from finfocus overview --state-only, when state-only is true'
     value: ${{ steps.run.outputs.state-projected-monthly }}
+  cost-push-result:
+    description: 'The finfocus cost push JSON result when push-costs is true: stack, dryRun, tags, and each tag and annotation outcome (written, skipped, failed). Set even when a write failed.'
+    value: ${{ steps.run.outputs.cost-push-result }}
+  gate-bypassed:
+    description: 'Whether failed fail-on-* policy gates were bypassed via bypass-label (true or false).'
+    value: ${{ steps.run.outputs.gate-bypassed }}
+  gate-bypass-actor:
+    description: 'GitHub login of the user who applied bypass-label when gate-bypassed is true, otherwise empty.'
+    value: ${{ steps.run.outputs.gate-bypass-actor }}
+  gate-failures:
+    description: 'JSON array of failed policy gates ({ gate, threshold, observed, message }).'
+    value: ${{ steps.run.outputs.gate-failures }}
+  drift-report-issue-number:
+    description: 'Issue number of the created or updated drift report tracking issue, or empty when no issue was written.'
+    value: ${{ steps.run.outputs.drift-report-issue-number }}
+  drift-report-issue-url:
+    description: 'URL of the created or updated drift report tracking issue, or empty when no issue was written.'
+    value: ${{ steps.run.outputs.drift-report-issue-url }}
 
 runs:
   using: 'composite'
@@ -281,17 +382,31 @@ runs:
         INPUT_INSTALL_PLUGINS: ${{ inputs.install-plugins }}
         INPUT_BEHAVIOR_ON_ERROR: ${{ inputs.behavior-on-error }}
         INPUT_POST_COMMENT: ${{ inputs.post-comment }}
+        INPUT_COMMENT_TAG: ${{ inputs.comment-tag }}
         INPUT_FAIL_ON_COST_INCREASE: ${{ inputs.fail-on-cost-increase }}
         INPUT_FAIL_ON_BUDGET_BREACH: ${{ inputs.fail-on-budget-breach }}
+        INPUT_BYPASS_LABEL: ${{ inputs.bypass-label }}
+        INPUT_BYPASS_MIN_PERMISSION: ${{ inputs.bypass-min-permission }}
         INPUT_ANALYZER_MODE: ${{ inputs.analyzer-mode }}
         INPUT_DETAILED_COMMENT: ${{ inputs.detailed-comment }}
         INPUT_INCLUDE_RECOMMENDATIONS: ${{ inputs.include-recommendations }}
         INPUT_LOG_LEVEL: ${{ inputs.log-level }}
         INPUT_DEBUG: ${{ inputs.debug }}
         INPUT_INCLUDE_ACTUAL_COSTS: ${{ inputs.include-actual-costs }}
+        INPUT_INCLUDE_ANOMALIES: ${{ inputs.include-anomalies }}
+        INPUT_ANOMALY_DAILY_BACKFILL: ${{ inputs.anomaly-daily-backfill }}
+        INPUT_DRIFT_REPORT: ${{ inputs.drift-report }}
+        INPUT_DRIFT_REPORT_KEY: ${{ inputs.drift-report-key }}
+        INPUT_DRIFT_REPORT_LABEL: ${{ inputs.drift-report-label }}
+        INPUT_DRIFT_REPORT_ISSUE: ${{ inputs.drift-report-issue }}
         INPUT_ACTUAL_COSTS_PERIOD: ${{ inputs.actual-costs-period }}
         INPUT_PULUMI_STATE_JSON: ${{ inputs.pulumi-state-json }}
         INPUT_TERRAFORM_STATE: ${{ inputs.terraform-state }}
+        INPUT_TERRAFORM_PLAN_JSON: ${{ inputs.terraform-plan-json }}
+        INPUT_PUSH_COSTS: ${{ inputs.push-costs }}
+        INPUT_PUSH_DRY_RUN: ${{ inputs.push-dry-run }}
+        INPUT_PULUMI_STACK: ${{ inputs.pulumi-stack }}
+        INPUT_PULUMI_PROJECT_DIR: ${{ inputs.pulumi-project-dir }}
         INPUT_ACTUAL_COSTS_GROUP_BY: ${{ inputs.actual-costs-group-by }}
         INPUT_INCLUDE_SUSTAINABILITY: ${{ inputs.include-sustainability }}
         INPUT_UTILIZATION_RATE: ${{ inputs.utilization-rate }}
@@ -301,6 +416,7 @@ runs:
         INPUT_BUDGET_CURRENCY: ${{ inputs.budget-currency }}
         INPUT_BUDGET_PERIOD: ${{ inputs.budget-period }}
         INPUT_BUDGET_ALERTS: ${{ inputs.budget-alerts }}
+        INPUT_BUDGET_SCOPE: ${{ inputs.budget-scope }}
         INPUT_ESTIMATE_SPEC: ${{ inputs.estimate-spec }}
         INPUT_INCLUDE_CLUSTER_COSTS: ${{ inputs.include-cluster-costs }}
         INPUT_CLUSTER_GROUP_BY: ${{ inputs.cluster-group-by }}
@@ -323,9 +439,13 @@ runs:
         INPUT_OUTPUT_FORMAT: ${{ inputs.output-format }}
         INPUT_INCLUDE_FORECAST: ${{ inputs.include-forecast }}
         INPUT_FORECAST_MONTHS: ${{ inputs.forecast-months }}
+        INPUT_LIFECYCLE_WARNING_DAYS: ${{ inputs.lifecycle-warning-days }}
+        INPUT_FORECAST_GROWTH_RATE: ${{ inputs.forecast-growth-rate }}
         INPUT_GROWTH_MODEL: ${{ inputs.growth-model }}
     - name: 'Upload cost report'
-      if: inputs.generate-artifact == 'true'
+      # A tolerated error (behavior-on-error warn or silent) may stop the run
+      # before the report is written; upload it only when it exists.
+      if: inputs.generate-artifact == 'true' && (steps.run.outputs.tolerated-error != 'true' || steps.run.outputs.report-json-path != '')
       uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.artifact-name }}

@@ -2,7 +2,6 @@ import {
   FinfocusReport,
   ActionConfiguration,
   RecommendationsReport,
-  ActualCostReport,
   SustainabilityReport,
   EquivalencyMetrics,
   BudgetStatus,
@@ -11,11 +10,21 @@ import {
   FinfocusReportError,
   ClusterReport,
   StateOnlyReport,
+  AnomalyReport,
+  CommentSections,
+  DriftReportMeta,
   isV041Diff,
 } from './types.js';
 import { normalizeCarbonToKg } from './analyze.js';
 import { collectDeclineNotes } from './v04.js';
-import { formatDisplaySections, usesDisplayControls } from './display.js';
+import { formatDisplaySections, markdownTableCell, usesDisplayControls } from './display.js';
+import { formatSupportLifecycleSection } from './lifecycle.js';
+import {
+  monthlyTotals,
+  pricedResources,
+  unpricedBeforeCounts,
+  unpricedBeforeNote,
+} from './totals.js';
 
 /**
  * Calculate achievable savings from recommendations by taking the max per resource+action_type group.
@@ -53,7 +62,7 @@ export function calculateAchievableSavings(
   for (const rec of recommendations) {
     const key = `${rec.resource_id}::${rec.action_type}`;
     const current = groups.get(key) ?? 0;
-    groups.set(key, Math.max(current, rec.estimated_savings));
+    groups.set(key, Math.max(current, rec.estimated_savings ?? 0));
   }
 
   return Array.from(groups.values()).reduce((sum, val) => sum + val, 0);
@@ -197,17 +206,19 @@ function getAlertType(status: string | number): 'NOTE' | 'WARNING' | 'CAUTION' {
  * Renders budget status using GitHub's native alert syntax for better visual impact.
  *
  * Uses [!CAUTION] for exceeded/critical, [!WARNING] for warning state, [!NOTE] otherwise.
- * Displays budget amount, current spend, progress bar, and any triggered alerts.
+ * Displays budget amount, projected monthly cost, progress bar, and the alert
+ * thresholds the projected cost reaches. Every alert, whatever its type, is a
+ * plain comparison of the projected cost with the budget.
  *
  * @param budgetStatus - Budget status data; returns empty string if not configured
  * @returns Markdown string with GitHub alert syntax, or empty string when budget not configured
  */
-function formatBudgetSection(budgetStatus?: BudgetStatus): string {
+function formatBudgetSection(budgetStatus?: BudgetStatus, gateNote?: string): string {
   if (!budgetStatus || !budgetStatus.configured) {
     return '';
   }
 
-  const { amount, period, spent, percentUsed, alerts, currency } = budgetStatus;
+  const { amount, period, source, health, spent, percentUsed, alerts, currency } = budgetStatus;
   const currencySymbol = getCurrencySymbol(currency);
   const alertType = getAlertType(percentUsed ?? 0);
 
@@ -227,13 +238,18 @@ function formatBudgetSection(budgetStatus?: BudgetStatus): string {
   lines.push(`> **${statusTitle}**`);
   lines.push(`>`);
 
-  const budgetLine = `> **Budget:** ${currencySymbol}${amount?.toFixed(2) ?? 'N/A'}/${period ?? 'monthly'}`;
+  const periodSuffix = period === undefined ? '' : `/${period}`;
+  const sourceSuffix = source === undefined ? '' : ` (${source})`;
+  const budgetLine = `> **Budget:** ${currencySymbol}${amount?.toFixed(2) ?? 'N/A'}${periodSuffix}${sourceSuffix}`;
   lines.push(budgetLine);
+  if (health !== undefined) {
+    lines.push(`> **Plugin health:** ${health}`);
+  }
 
   if (spent !== undefined && percentUsed !== undefined) {
     const progressBar = generateProgressBar(percentUsed);
     lines.push(
-      `> **Spent:** ${currencySymbol}${spent.toFixed(2)} (${percentUsed.toFixed(0)}%) ${progressBar}`,
+      `> **Projected:** ${currencySymbol}${spent.toFixed(2)} (${percentUsed.toFixed(0)}%) ${progressBar}`,
     );
   }
 
@@ -243,9 +259,14 @@ function formatBudgetSection(budgetStatus?: BudgetStatus): string {
     if (triggeredAlerts.length > 0) {
       lines.push(`>`);
       triggeredAlerts.forEach((a) => {
-        lines.push(`> - ${a.threshold}% ${a.type} threshold exceeded`);
+        lines.push(`> - Projected cost is at least ${a.threshold}% of the budget`);
       });
     }
+  }
+
+  if (gateNote) {
+    lines.push(`>`);
+    lines.push(`> ${gateNote}`);
   }
 
   return '\n' + lines.join('\n') + '\n';
@@ -297,7 +318,7 @@ function formatSustainabilitySection(
 
   // Build Resource Breakdown by Carbon Impact
   let resourceTable = '';
-  const resources = finfocusReport?.resources ?? finfocusReport?.summary?.resources ?? [];
+  const resources = finfocusReport ? pricedResources(finfocusReport) : [];
 
   if (resources.length > 0) {
     const resourcesWithCarbon = resources
@@ -465,6 +486,22 @@ function extractPercentChange(diff?: any): number {
   return 0;
 }
 
+/**
+ * Percent change of the whole stack. The stack total can also include changed
+ * resources repriced against the whole stack, which the plan diff leaves out,
+ * so the change is measured on the stack totals, not the plan diff.
+ */
+function percentOfStackBefore(stackTotal: number, before: number): number {
+  const change = stackTotal - before;
+  if (before <= 0) return change > 0 ? 100 : 0;
+  return (change / before) * 100;
+}
+
+function formatForecastDate(time: string): string {
+  const match = time.match(/^(\d{4}-\d{2}-\d{2})/);
+  return match ? match[1] : time;
+}
+
 function formatForecastSection(
   forecast: ActionConfiguration['forecast'],
   currency: string,
@@ -472,16 +509,71 @@ function formatForecastSection(
   if (!forecast) {
     return '';
   }
-  const symbol = getCurrencySymbol(currency);
+  const fcCurrency = forecast.currency || currency;
+  const symbol = getCurrencySymbol(fcCurrency);
+
+  if (forecast.source === 'cli' && forecast.points && forecast.points.length > 0) {
+    const modelNote = forecast.cliModel ? ` (${forecast.cliModel})` : '';
+    const rows = forecast.points
+      .map(
+        (point, index) =>
+          `| ${index} | ${formatForecastDate(point.time)} | ${symbol}${point.value.toFixed(2)} ${fcCurrency} |`,
+      )
+      .join('\n');
+
+    let budgetLine = '';
+    if (forecast.budget) {
+      const budgetCurrency = forecast.budget.currency || fcCurrency;
+      const budgetSymbol = getCurrencySymbol(budgetCurrency);
+      const limit =
+        typeof forecast.budget.limit === 'number'
+          ? forecast.budget.limit
+          : typeof forecast.budget.amount === 'number'
+            ? forecast.budget.amount
+            : undefined;
+      if (limit !== undefined) {
+        const exceededNote =
+          forecast.budget.exceeded === true
+            ? forecast.budget.exceededAt
+              ? ` (exceeded at ${formatForecastDate(forecast.budget.exceededAt)})`
+              : ' (exceeded)'
+            : '';
+        budgetLine = `\n\nBudget: ${budgetSymbol}${limit.toFixed(2)} ${budgetCurrency}${exceededNote}.`;
+      }
+    }
+
+    const warningsBlock =
+      forecast.warnings && forecast.warnings.length > 0
+        ? `\n\n<details>\n<summary>Forecast warnings (${forecast.warnings.length})</summary>\n\n${forecast.warnings.map((w) => `- ${w}`).join('\n')}\n</details>`
+        : '';
+
+    return `
+
+### Cost forecast
+
+Source: \`finfocus cost forecast\`${modelNote}.
+
+| Month | Date | Projected monthly |
+| :--- | :--- | ---: |
+${rows}${budgetLine}${warningsBlock}
+`;
+  }
+
+  const reason = forecast.fallbackReason || 'finfocus < v0.4.5';
+  const fallbackRows: string[] = [];
+  for (let m = 0; m <= forecast.months; m++) {
+    fallbackRows.push(`| ${m} | ${symbol}${forecast.projected.toFixed(2)} ${fcCurrency} |`);
+  }
+
   return `
 
 ### Cost forecast
 
-No historical cost series is available, so the growth rate is 0. The ${forecast.model} model holds the current monthly total for ${forecast.months} months.
+Source: held at the current total (${reason}).
 
-| Months ahead | Projected monthly |
+| Month | Projected monthly |
 | :--- | ---: |
-| ${forecast.months} | ${symbol}${forecast.projected.toFixed(2)} ${currency} |
+${fallbackRows.join('\n')}
 `;
 }
 
@@ -498,7 +590,10 @@ function formatRecommendationsSection(recommendationsReport?: RecommendationsRep
   const recRows = recommendationsReport.recommendations
     .map((rec) => {
       const name = rec.resource_id.split('::').pop() || rec.resource_id;
-      const savings = `${rec.estimated_savings.toFixed(2)} ${rec.currency}`;
+      const savings =
+        rec.estimated_savings === undefined
+          ? '—'
+          : `${rec.estimated_savings.toFixed(2)} ${rec.currency}`;
       if (!scored) {
         return `| ${name} | ${rec.description} | ${savings} |`;
       }
@@ -658,37 +753,107 @@ ${errorRows}${truncatedNote}
 }
 
 /**
- * Assembles a markdown-formatted cloud cost comment combining cost, resource, budget, recommendation, actuals, and sustainability data.
+ * Format the Cost Anomalies section from `finfocus cost anomalies --output json`.
+ * Keeps "no anomalies among N resources" distinct from "not run".
+ */
+export function formatAnomaliesSection(report?: AnomalyReport, maxRows?: number): string {
+  if (!report) {
+    return '';
+  }
+
+  const considered = report.considered;
+  const resourceLabel = considered === 1 ? 'resource' : 'resources';
+  const footnote =
+    '*Thresholds are set by finfocus (10% run-rate drift; robust z-score 3.5 over at least 14 days).*';
+
+  if (report.anomalies.length === 0) {
+    return `
+
+<details>
+<summary><strong>🚨 Cost Anomalies</strong> (none among ${considered} ${resourceLabel})</summary>
+
+No anomalies among ${considered} ${resourceLabel}.
+
+${footnote}
+
+</details>
+`;
+  }
+
+  const limit = maxRows === 0 ? report.anomalies.length : (maxRows ?? 10);
+  const displayRows = report.anomalies.slice(0, limit);
+  const truncated = report.anomalies.length > limit ? report.anomalies.length - limit : 0;
+
+  const rows = displayRows
+    .map((row) => {
+      const cell = markdownTableCell;
+      const resourceShort = cell(row.resource.split('::').pop() || row.resource);
+      const driftPercent =
+        row.method === 'robust-median' && row.baseline === 0
+          ? 'n/a'
+          : typeof row.percentDrift === 'number'
+            ? `${row.percentDrift >= 0 ? '+' : ''}${row.percentDrift.toFixed(1)}%`
+            : 'n/a';
+      return (
+        `| ${resourceShort} | ${cell(row.type)} | ${cell(row.method)} | ` +
+        `${row.baseline.toFixed(2)} | ${row.observed.toFixed(2)} | ` +
+        `${row.deviation.toFixed(2)} | ${driftPercent} | ${cell(row.currency)} | ${cell(row.period)} |`
+      );
+    })
+    .join('\n');
+
+  const truncatedNote = truncated > 0 ? `\n\nand ${truncated} more` : '';
+
+  return `
+
+<details>
+<summary><strong>🚨 Cost Anomalies</strong> (${report.anomalies.length} found among ${considered} ${resourceLabel})</summary>
+
+| Resource | Type | Method | Baseline | Observed | Deviation | Drift % | Currency | Period |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
+${rows}${truncatedNote}
+
+${footnote}
+
+</details>
+`;
+}
+
+/**
+ * Assembles a markdown-formatted cloud cost comment combining cost, resource, budget, recommendation, actuals, anomalies, and sustainability data.
  *
  * @param report - Primary finfocus report containing summary, resources, diffs, and provider breakdown
  * @param config - Optional action configuration that controls formatting and which sections to show
- * @param recommendationsReport - Optional recommendations with estimated savings to include in the comment
- * @param actualCostReport - Optional actual cost data (time window, items, totals) to include alongside estimates
- * @param sustainabilityReport - Optional sustainability metrics (CO2e and related details) to include
- * @param budgetStatus - Optional budget status rendered via GitHub alert syntax
- * @param estimateReport - Optional what-if estimate report to include
- * @param clusterReport - Optional Kubernetes cluster allocation from `finfocus cost cluster`
- * @param stateOnlyReport - Optional `finfocus overview --state-only` summary
- * @returns A markdown string containing the assembled comment body with sections for projected monthly cost, cost diff and percent change, budget status, resource and provider breakdowns, actual costs, recommendations, what-if estimate, sustainability, and an optional detailed note.
+ * @param sections - Optional report sections to render inside the comment body
+ * @returns A markdown string containing the assembled comment body.
  */
 export function formatCommentBody(
   report: FinfocusReport,
   config?: ActionConfiguration,
-  recommendationsReport?: RecommendationsReport,
-  actualCostReport?: ActualCostReport,
-  sustainabilityReport?: SustainabilityReport,
-  budgetStatus?: BudgetStatus,
-  estimateReport?: EstimateReport,
-  clusterReport?: ClusterReport,
-  stateOnlyReport?: StateOnlyReport,
+  sections?: CommentSections,
+  prefix = '',
 ): string {
-  // Handle both new and legacy report formats
-  const currency = report.summary?.currency ?? report.currency ?? 'USD';
-  const totalMonthly = report.summary?.totalMonthly ?? report.projected_monthly_cost ?? 0;
+  const {
+    recommendations: recommendationsReport,
+    actualCosts: actualCostReport,
+    sustainability: sustainabilityReport,
+    budget: budgetStatus,
+    estimate: estimateReport,
+    cluster: clusterReport,
+    stateOnly: stateOnlyReport,
+    anomalies: anomalyReport,
+    bypassBanner,
+  } = sections ?? {};
+  const totals = monthlyTotals(report);
+  const currency = totals.currency;
+  const totalMonthly = totals.displayed;
   const total = totalMonthly.toFixed(2);
 
   const monthlyCostChange = extractMonthlyCostChange(report.diff);
-  const percentChange = extractPercentChange(report.diff);
+  const percentChange =
+    totals.stack === undefined || totals.stackBefore === undefined
+      ? extractPercentChange(report.diff)
+      : percentOfStackBefore(totals.stack, totals.stackBefore);
   const diff = monthlyCostChange.toFixed(2);
   const percent = percentChange.toFixed(2);
 
@@ -699,15 +864,21 @@ export function formatCommentBody(
     } else if (monthlyCostChange < 0) {
       diffText = `📉 ${diffText}`;
     }
+    const beforeNote = unpricedBeforeNote(unpricedBeforeCounts(report));
+    if (beforeNote) {
+      diffText = `${diffText} (${beforeNote})`;
+    }
   }
 
   const resources = report.resources ?? report.summary?.resources ?? [];
+  let lifecycleResources = resources;
   let resourceTable = '';
   let providerBreakdown = '';
   const isDetailed = config?.detailedComment === true;
 
   if (config && usesDisplayControls(config)) {
     const displayed = formatDisplaySections(report, config, currency);
+    lifecycleResources = displayed.filteredResources;
     resourceTable = displayed.resourceTable;
     providerBreakdown = displayed.groupTable;
   } else {
@@ -818,6 +989,10 @@ ${actualRows}
   const detailNote = isDetailed ? '\n*Detailed breakdown enabled*' : '';
 
   const recommendationsSection = formatRecommendationsSection(recommendationsReport);
+  const supportLifecycleSection = formatSupportLifecycleSection(
+    lifecycleResources,
+    config?.lifecycleWarningDays,
+  );
 
   const sustainabilitySection = sustainabilityReport
     ? formatSustainabilitySection(sustainabilityReport, config, report)
@@ -827,13 +1002,28 @@ ${actualRows}
 
   const estimateSection = estimateReport ? formatEstimateSection(estimateReport) : '';
 
-  const unpricedResourcesSection = formatUnpricedResourcesSection(report.errors);
+  const unpricedResourcesSection = formatUnpricedResourcesSection(totals.errors);
   const declineSection = formatDeclineSection(report);
   const clusterSection = clusterReport ? formatClusterSection(clusterReport) : '';
   const stateOnlySection = stateOnlyReport ? formatStateOnlySection(stateOnlyReport) : '';
+  const anomaliesSection = formatAnomaliesSection(anomalyReport, config?.maxResourcesDisplayed);
 
+  const planTotal = `${totals.plan.toFixed(2)} ${currency}`;
+  const stackDiffers = totals.stack !== undefined && totals.plan !== totals.stack;
+  // Budget exit codes from finfocus use the plan total, not the stack total.
+  const gateNote =
+    config?.failOnBudgetBreach && config.budgetScope !== 'stack' && stackDiffers
+      ? `\`fail-on-budget-breach\` checks the changed resources (${planTotal}), not the whole stack.`
+      : undefined;
   // Basic budget status section (local math; finfocus has no budget status command)
-  const budgetSection = formatBudgetSection(budgetStatus);
+  const budgetSection = formatBudgetSection(budgetStatus, gateNote);
+  const changedRow = totals.stack !== undefined ? `| **Changed Resources** | ${planTotal} |\n` : '';
+  const stackCount =
+    totals.stackResources !== undefined ? ` (${totals.stackResources} resources)` : '';
+  const stackNote =
+    totals.stack !== undefined
+      ? `\nProjected Monthly is the whole stack${stackCount}, unchanged deployed resources included. Changed Resources and Cost Diff cover what this change touches.\n`
+      : '';
 
   // Calculate percent used for dashboard from budget status
   const percentUsed = budgetStatus?.percentUsed;
@@ -851,9 +1041,11 @@ ${actualRows}
     achievableSavings,
   );
 
-  return `## Cloud Cost Estimate
+  const bypassSection = bypassBanner ? `${bypassBanner}\n\n` : '';
 
-${dashboardSummary}
+  const beforeLifecycle = `${prefix}## Cloud Cost Estimate
+
+${bypassSection}${dashboardSummary}
 ${budgetSection}
 <details>
 <summary><strong>📈 Cost Details</strong></summary>
@@ -861,11 +1053,162 @@ ${budgetSection}
 | Metric | Value |
 | :--- | ---: |
 | **Projected Monthly** | ${total} ${currency} |
-${actualCostRow ? actualCostRow + '\n' : ''}| **Cost Diff** | ${diffText} |
+${changedRow}${actualCostRow ? actualCostRow + '\n' : ''}| **Cost Diff** | ${diffText} |
 | **% Change** | ${percent}% |
+${stackNote}
+</details>
+${resourceTable}${providerBreakdown}${actualCostSection}${anomaliesSection}${unpricedResourcesSection}${declineSection}${clusterSection}${stateOnlySection}${recommendationsSection}`;
+  const afterLifecycle = `${estimateSection}${forecastSection}${sustainabilitySection}${detailNote}
+
+---
+<sub>Estimates by [finfocus](https://github.com/rshade/finfocus)</sub>
+`;
+  // Keep the existing report intact if the optional table would exceed GitHub's limit.
+  const fits =
+    beforeLifecycle.length + supportLifecycleSection.length + afterLifecycle.length <= 65_536;
+  return beforeLifecycle + (fits ? supportLifecycleSection : '') + afterLifecycle;
+}
+
+/**
+ * Renders a scheduled/push/workflow_dispatch cost drift report from the current
+ * run's sections and metadata. Omits PR-only diff / "Monthly change" rows and
+ * never reads anything from a previous issue body.
+ */
+export function formatDriftReport(
+  sections: CommentSections,
+  meta: DriftReportMeta,
+  report?: FinfocusReport,
+  config?: ActionConfiguration,
+): string {
+  const {
+    recommendations: recommendationsReport,
+    actualCosts: actualCostReport,
+    sustainability: sustainabilityReport,
+    budget: budgetStatus,
+    stateOnly: stateOnlyReport,
+    anomalies: anomalyReport,
+  } = sections;
+
+  const metaLines: string[] = [`- **Key:** \`${meta.key}\``];
+  if (meta.stack) {
+    metaLines.push(`- **Stack:** \`${meta.stack}\``);
+  }
+  if (meta.sha) {
+    metaLines.push(`- **Commit:** \`${meta.sha}\``);
+  }
+  if (meta.runUrl) {
+    metaLines.push(`- **Run:** [View workflow run](${meta.runUrl})`);
+  }
+  metaLines.push(`- **Run time:** ${meta.runTime}`);
+
+  const totals = report ? monthlyTotals(report) : undefined;
+  const currency = stateOnlyReport?.summary.currency || totals?.currency || 'USD';
+  const projectedMonthly = stateOnlyReport?.summary.projectedMonthly ?? totals?.displayed;
+
+  const summaryRows: string[] = [];
+  if (projectedMonthly !== undefined) {
+    summaryRows.push(`| **Projected Monthly** | ${projectedMonthly.toFixed(2)} ${currency} |`);
+  }
+  if (actualCostReport) {
+    summaryRows.push(
+      `| **Actual (${config?.actualCostsPeriod || '7d'})** | ${actualCostReport.total.toFixed(2)} ${actualCostReport.currency} |`,
+    );
+  } else if (stateOnlyReport) {
+    summaryRows.push(
+      `| **Actual month-to-date** | ${stateOnlyReport.summary.totalActualMTD.toFixed(2)} ${currency} |`,
+    );
+  }
+
+  const summaryTable =
+    summaryRows.length > 0
+      ? `\n\n| Metric | Value |\n| :--- | ---: |\n${summaryRows.join('\n')}\n`
+      : '';
+
+  let resourceTable = '';
+  if (report) {
+    const resources = report.resources ?? report.summary?.resources ?? [];
+    if (resources.length > 0) {
+      const sortedResources = [...resources].sort((a, b) => b.monthly - a.monthly);
+      const isDetailed = config?.detailedComment === true;
+      if (isDetailed) {
+        const resourceRows = sortedResources
+          .map((r) => {
+            const name = r.resourceId.split('::').pop() || r.resourceId;
+            const notes = r.notes ? `<br/>*${r.notes}*` : '';
+            return `| ${name} | ${r.resourceType} | ${r.monthly.toFixed(2)} ${currency} | ${notes} |`;
+          })
+          .join('\n');
+        resourceTable = `
+
+<details>
+<summary><strong>📋 Full Resource Breakdown</strong> (${sortedResources.length} resources)</summary>
+
+| Resource | Type | Monthly Cost | Notes |
+| :--- | :--- | ---: | :--- |
+${resourceRows}
 
 </details>
-${resourceTable}${providerBreakdown}${actualCostSection}${unpricedResourcesSection}${declineSection}${clusterSection}${stateOnlySection}${recommendationsSection}${estimateSection}${forecastSection}${sustainabilitySection}${detailNote}
+`;
+      } else {
+        const topResources = sortedResources.filter((r) => r.monthly > 0).slice(0, 10);
+        if (topResources.length > 0) {
+          const resourceRows = topResources
+            .map((r) => {
+              const name = r.resourceId.split('::').pop() || r.resourceId;
+              return `| ${name} | ${r.resourceType} | ${r.monthly.toFixed(2)} ${currency} |`;
+            })
+            .join('\n');
+          resourceTable = `
+
+<details>
+<summary><strong>📊 Top Resources</strong> (${topResources.length} of ${resources.length})</summary>
+
+| Resource | Type | Monthly Cost |
+| :--- | :--- | ---: |
+${resourceRows}
+
+</details>
+`;
+        }
+      }
+    }
+  }
+
+  let actualCostSection = '';
+  if (actualCostReport && actualCostReport.items.length > 0) {
+    const actualRows = [...actualCostReport.items]
+      .sort((a, b) => b.cost - a.cost)
+      .map((item) => `| ${item.name} | ${item.cost.toFixed(2)} ${item.currency} |`)
+      .join('\n');
+    actualCostSection = `
+
+<details>
+<summary><strong>💵 Actual Costs</strong> (${actualCostReport.startDate} to ${actualCostReport.endDate})</summary>
+
+| ${config?.actualCostsGroupBy || 'Provider'} | Cost |
+| :--- | ---: |
+| **Total** | **${actualCostReport.total.toFixed(2)} ${actualCostReport.currency}** |
+${actualRows}
+
+</details>
+`;
+  }
+
+  const anomaliesSection = meta.anomaliesUnavailableReason
+    ? `\n\n### Cost Anomalies\n\n${meta.anomaliesUnavailableReason}\n`
+    : formatAnomaliesSection(anomalyReport, config?.maxResourcesDisplayed);
+
+  const budgetSection = formatBudgetSection(budgetStatus);
+  const unpricedResourcesSection = totals ? formatUnpricedResourcesSection(totals.errors) : '';
+  const stateOnlySection = stateOnlyReport ? formatStateOnlySection(stateOnlyReport) : '';
+  const recommendationsSection = formatRecommendationsSection(recommendationsReport);
+  const sustainabilitySection = sustainabilityReport
+    ? formatSustainabilitySection(sustainabilityReport, config, report)
+    : '';
+
+  return `## Scheduled Cost Drift Report
+
+${metaLines.join('\n')}${summaryTable}${budgetSection}${resourceTable}${actualCostSection}${anomaliesSection}${unpricedResourcesSection}${stateOnlySection}${recommendationsSection}${sustainabilitySection}
 
 ---
 <sub>Estimates by [finfocus](https://github.com/rshade/finfocus)</sub>

@@ -1,4 +1,6 @@
 import {
+  annotateReportForComment,
+  annotateReportFromOperations,
   annotateReportFromPlan,
   filterArgs,
   formatDisplaySections,
@@ -12,6 +14,9 @@ import {
   serviceOf,
 } from '../../src/display.js';
 import { ActionConfiguration, FinfocusReport, FinfocusResource } from '../../src/types.js';
+import * as core from '@actions/core';
+
+jest.mock('@actions/core');
 
 function resource(
   partial: Partial<FinfocusResource> & Pick<FinfocusResource, 'resourceId'>,
@@ -220,7 +225,76 @@ describe('formatDisplaySections', () => {
     const body = formatDisplaySections(report, config({ showOnlyChanges: true }), 'USD');
     expect(body.resourceTable).toContain('✨ Create');
     expect(body.resourceTable).toContain('Net change');
-    expect(body.resourceTable).toContain('+12.50 USD');
+    expect(body.resourceTable).toContain('| **Net change** | | | +12.50 USD |');
+  });
+
+  it('marks net change as not exact and notes missing savings when beforeError is present', () => {
+    const report: FinfocusReport = {
+      summary: { totalMonthly: 120, totalHourly: 0.16, currency: 'USD' },
+      diff: {
+        totalBefore: 0,
+        totalAfter: 120,
+        totalDelta: 120,
+        currency: 'USD',
+        creates: 0,
+        updates: 1,
+        deletes: 1,
+        unchanged: 0,
+      },
+      resources: [
+        resource({
+          resourceId: 'urn::db',
+          monthly: 120,
+          change: 'update',
+          beforeError: { code: 'NO_PRICE', message: 'no old price' },
+        }),
+        resource({
+          resourceId: 'urn::old',
+          monthly: 0,
+          change: 'delete',
+          beforeError: { code: 'NO_PRICE', message: 'no old price' },
+        }),
+      ],
+    };
+    const body = formatDisplaySections(report, config({ showOnlyChanges: true }), 'USD');
+    expect(body.resourceTable).toContain(
+      '| **Net change** | | | +120.00 USD (not exact: 1 unpriced before; missing savings: 1 unpriced delete) |',
+    );
+  });
+
+  it('notes missing savings on delete beforeError even without update beforeError', () => {
+    const report: FinfocusReport = {
+      summary: { totalMonthly: 50, totalHourly: 0.07, currency: 'USD' },
+      diff: {
+        totalBefore: 0,
+        totalAfter: 50,
+        totalDelta: 50,
+        currency: 'USD',
+        creates: 1,
+        updates: 0,
+        deletes: 2,
+        unchanged: 0,
+      },
+      resources: [
+        resource({ resourceId: 'urn::web', monthly: 50, change: 'create' }),
+        resource({
+          resourceId: 'urn::old-1',
+          monthly: 0,
+          change: 'delete',
+          beforeError: { message: 'no old price' },
+        }),
+        resource({
+          resourceId: 'urn::old-2',
+          monthly: 0,
+          change: 'delete',
+          beforeError: { message: 'no old price' },
+        }),
+      ],
+    };
+    const body = formatDisplaySections(report, config({ showOnlyChanges: true }), 'USD');
+    expect(body.resourceTable).toContain(
+      '| **Net change** | | | +50.00 USD (missing savings: 2 unpriced deletes) |',
+    );
   });
 
   it('names the artifact when the comment cap hides resources', () => {
@@ -267,6 +341,62 @@ describe('plan annotations', () => {
     expect(annotated.resources?.[0].change).toBe('create');
     expect(annotated.resources?.[0].tags).toEqual({ Environment: 'dev' });
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('warns about an invalid plan without quoting its content', () => {
+    const fs = jest.requireActual('fs') as typeof import('fs');
+    const path = jest.requireActual('path') as typeof import('path');
+    const os = jest.requireActual('os') as typeof import('os');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'finfocus-plan-'));
+    const planPath = path.join(dir, 'plan.json');
+    fs.writeFileSync(planPath, 'hunter2 {}');
+    const report: FinfocusReport = {
+      summary: { totalMonthly: 10, totalHourly: 0.01, currency: 'USD' },
+      resources: [resource({ resourceId: 'urn::web' })],
+    };
+
+    expect(annotateReportFromPlan(report, planPath, true)).toBe(report);
+    const warnings = (core.warning as jest.Mock).mock.calls.map((call) => String(call[0]));
+    expect(warnings).toContainEqual(expect.stringContaining('Could not read Pulumi plan'));
+    expect(warnings.some((line) => line.includes('hunter'))).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('operation annotations for a Terraform plan', () => {
+  it('uses the finfocus operation as the change, so show-only-changes hides same rows', () => {
+    const report: FinfocusReport = {
+      summary: { totalMonthly: 80, totalHourly: 0.1, currency: 'USD' },
+      resources: [
+        resource({ resourceId: 'aws_instance.web', monthly: 70, operation: 'create' }),
+        resource({ resourceId: 'aws_instance.old', monthly: 10, operation: 'same' }),
+        resource({ resourceId: 'aws_instance.db', monthly: 0, operation: 'replace' }),
+      ],
+    };
+
+    const annotated = annotateReportFromOperations(report);
+    const selected = selectResources(annotated.resources ?? [], config({ showOnlyChanges: true }));
+
+    expect(selected.shown.map((row) => row.resourceId)).toEqual([
+      'aws_instance.web',
+      'aws_instance.db',
+    ]);
+    expect(annotated.summary.totalMonthly).toBe(80);
+  });
+});
+
+describe('annotateReportForComment', () => {
+  it('takes the change column from finfocus operations for a Terraform plan', () => {
+    const report: FinfocusReport = {
+      summary: { totalMonthly: 70, totalHourly: 0.1, currency: 'USD' },
+      resources: [resource({ resourceId: 'aws_instance.web', monthly: 70, operation: 'create' })],
+    };
+    const annotated = annotateReportForComment(
+      report,
+      { kind: 'terraform-plan', flag: '--terraform-plan', path: 'tf.json' },
+      config(),
+    );
+    expect(annotated.resources?.[0].change).toBe('create');
   });
 });
 

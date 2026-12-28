@@ -2,7 +2,7 @@ import * as core from '@actions/core';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { ConfigManager } from '../../src/config.js';
+import { ConfigManager, parseBudgetScope, validateBudgetScope } from '../../src/config.js';
 import { ActionConfiguration } from '../../src/types.js';
 
 jest.mock('@actions/core');
@@ -96,10 +96,7 @@ describe('ConfigManager', () => {
               amount: 1000,
               currency: 'USD',
               period: 'monthly',
-              alerts: [
-                { threshold: 80, type: 'actual' },
-                { threshold: 100, type: 'forecasted' },
-              ],
+              alerts: [{ threshold: 100, type: 'actual' }],
             },
           },
         },
@@ -163,7 +160,7 @@ describe('ConfigManager', () => {
           cost: { budgets: { global: { alerts: { threshold: number }[] } } };
         }
       ).cost.budgets.global.alerts;
-      expect(alerts.map((alert) => alert.threshold)).toEqual([80, 100]);
+      expect(alerts).toEqual([{ threshold: 100, type: 'actual' }]);
     });
 
     it('should filter out invalid alert entries', async () => {
@@ -210,7 +207,7 @@ describe('ConfigManager', () => {
           cost: { budgets: { global: { alerts: { threshold: number }[] } } };
         }
       ).cost.budgets.global.alerts;
-      expect(alerts.map((alert) => alert.threshold)).toEqual([80, 100]);
+      expect(alerts).toEqual([{ threshold: 100, type: 'actual' }]);
     });
 
     it('should handle non-array JSON for alerts', async () => {
@@ -229,7 +226,7 @@ describe('ConfigManager', () => {
           cost: { budgets: { global: { alerts: { threshold: number }[] } } };
         }
       ).cost.budgets.global.alerts;
-      expect(alerts.map((alert) => alert.threshold)).toEqual([80, 100]);
+      expect(alerts).toEqual([{ threshold: 100, type: 'actual' }]);
     });
 
     it('should support yearly and quarterly periods', async () => {
@@ -288,10 +285,7 @@ describe('ConfigManager', () => {
               amount: 5,
               currency: 'USD',
               period: 'monthly',
-              alerts: [
-                { threshold: 80, type: 'actual' },
-                { threshold: 100, type: 'forecasted' },
-              ],
+              alerts: [{ threshold: 100, type: 'actual' }],
             },
           },
         },
@@ -311,10 +305,7 @@ describe('ConfigManager', () => {
             amount: 5,
             currency: 'USD',
             period: 'monthly',
-            alerts: [
-              { threshold: 80, type: 'actual' },
-              { threshold: 100, type: 'forecasted' },
-            ],
+            alerts: [{ threshold: 100, type: 'actual' }],
           },
         },
       });
@@ -394,7 +385,7 @@ describe('ConfigManager', () => {
   });
 
   describe('writeScoringConfig', () => {
-    it('adds jev scoring without removing an existing budget or plugins', async () => {
+    it('adds scorer scoring without removing an existing budget or plugins', async () => {
       await configManager.writeConfig({ budgetAmount: 5 } as ActionConfiguration);
       fs.writeFileSync(
         configPath(),
@@ -405,8 +396,11 @@ describe('ConfigManager', () => {
         'utf8',
       );
 
-      await configManager.writeScoringConfig({ enableJevScoring: true } as ActionConfiguration);
+      const plugin = await configManager.writeScoringConfig({
+        enableJevScoring: true,
+      } as ActionConfiguration);
 
+      expect(plugin).toBe('scorer');
       const written = readConfig();
       expect(written.installed_plugins).toEqual([{ name: 'aws-public' }]);
       expect(written.cost).toEqual({
@@ -415,19 +409,16 @@ describe('ConfigManager', () => {
             amount: 5,
             currency: 'USD',
             period: 'monthly',
-            alerts: [
-              { threshold: 80, type: 'actual' },
-              { threshold: 100, type: 'forecasted' },
-            ],
+            alerts: [{ threshold: 100, type: 'actual' }],
           },
         },
       });
       expect(written.scoring).toEqual({
         enabled: true,
-        plugin: 'jev',
+        plugin: 'scorer',
         identifier_mode: 'pseudonymized',
       });
-      expect(JSON.stringify(written)).not.toContain('TYPESAFE_API_KEY');
+      expect(JSON.stringify(written)).not.toMatch(/TYPESAFE_API_KEY|SCORER_API_KEY/);
     });
 
     it('leaves an existing scoring section unchanged', async () => {
@@ -437,8 +428,11 @@ describe('ConfigManager', () => {
       };
       fs.writeFileSync(configPath(), JSON.stringify(original), 'utf8');
 
-      await configManager.writeScoringConfig({ enableJevScoring: true } as ActionConfiguration);
+      const plugin = await configManager.writeScoringConfig({
+        enableJevScoring: true,
+      } as ActionConfiguration);
 
+      expect(plugin).toBe('other');
       expect(readConfig()).toEqual(original);
       expect(core.info).toHaveBeenCalledWith(
         'scoring section already present in config.hujson; leaving it unchanged',
@@ -446,8 +440,79 @@ describe('ConfigManager', () => {
     });
 
     it('does nothing when Jev scoring is disabled', async () => {
-      await configManager.writeScoringConfig({ enableJevScoring: false } as ActionConfiguration);
+      const plugin = await configManager.writeScoringConfig({
+        enableJevScoring: false,
+      } as ActionConfiguration);
+      expect(plugin).toBeUndefined();
       expect(fs.existsSync(configPath())).toBe(false);
     });
+
+    it('returns no plugin when an existing scoring section names none', async () => {
+      fs.writeFileSync(configPath(), JSON.stringify({ scoring: { enabled: true } }), 'utf8');
+
+      const plugin = await configManager.writeScoringConfig({
+        enableJevScoring: true,
+      } as ActionConfiguration);
+
+      expect(plugin).toBeUndefined();
+      expect(readConfig()).toEqual({ scoring: { enabled: true } });
+    });
+  });
+});
+
+describe('budget-scope parsing and validation', () => {
+  it('defaults empty input to plan', () => {
+    expect(parseBudgetScope('')).toBe('plan');
+    expect(parseBudgetScope('   ')).toBe('plan');
+  });
+
+  it('accepts plan and stack case-insensitively', () => {
+    expect(parseBudgetScope('plan')).toBe('plan');
+    expect(parseBudgetScope('PLAN')).toBe('plan');
+    expect(parseBudgetScope('stack')).toBe('stack');
+    expect(parseBudgetScope('Stack')).toBe('stack');
+  });
+
+  it('rejects unknown budget-scope values', () => {
+    expect(() => parseBudgetScope('global')).toThrow(/Invalid budget-scope "global"/);
+    expect(() => parseBudgetScope('resource')).toThrow(/Supported values: plan, stack/);
+  });
+
+  it('rejects stack scope with terraform-plan-json, terraform-state, or state-only', () => {
+    expect(() =>
+      validateBudgetScope({
+        budgetScope: 'stack',
+        terraformPlanJsonPath: 'tfplan.json',
+      } as ActionConfiguration),
+    ).toThrow(/terraform-plan-json/);
+
+    expect(() =>
+      validateBudgetScope({
+        budgetScope: 'stack',
+        terraformStatePath: 'terraform.tfstate',
+      } as ActionConfiguration),
+    ).toThrow(/terraform-state/);
+
+    expect(() =>
+      validateBudgetScope({
+        budgetScope: 'stack',
+        stateOnly: true,
+      } as ActionConfiguration),
+    ).toThrow(/state-only/);
+  });
+
+  it('allows plan scope with terraform inputs and stack scope with pulumi plan', () => {
+    expect(() =>
+      validateBudgetScope({
+        budgetScope: 'plan',
+        terraformPlanJsonPath: 'tfplan.json',
+      } as ActionConfiguration),
+    ).not.toThrow();
+    expect(() =>
+      validateBudgetScope({
+        budgetScope: 'stack',
+        pulumiPlanJsonPath: 'plan.json',
+      } as ActionConfiguration),
+    ).not.toThrow();
   });
 });

@@ -2,6 +2,9 @@ import * as core from '@actions/core';
 import * as fs from 'fs';
 
 import { ActionConfiguration, FinfocusReport, FinfocusResource, isV041Diff } from './types.js';
+import { jsonErrorWithoutExcerpt } from './errors.js';
+import { ProjectedInput } from './projected-input.js';
+import { unpricedBeforeCounts, unpricedBeforeNote } from './totals.js';
 
 const CHANGE_OPS = new Set([
   'create',
@@ -146,6 +149,37 @@ export function resourceName(resourceId: string): string {
   return resourceId.split('::').pop() || resourceId;
 }
 
+/**
+ * The report the comment shows, with each resource's change: finfocus's own
+ * operation for a Terraform plan, the Pulumi plan op otherwise.
+ */
+export function annotateReportForComment(
+  report: FinfocusReport,
+  input: ProjectedInput,
+  config: ActionConfiguration,
+): FinfocusReport {
+  if (input.kind === 'terraform-plan') {
+    return annotateReportFromOperations(report);
+  }
+  return annotateReportFromPlan(
+    report,
+    config.pulumiPlanJsonPath,
+    config.showOnlyChanges === true || (config.groupBy ?? '').startsWith('tag:'),
+  );
+}
+
+/**
+ * For a Terraform plan input, finfocus reports each resource's plan operation
+ * itself, so the comment's change column comes from that field instead of a
+ * Pulumi plan. `same` is not a change, so show-only-changes hides it.
+ */
+export function annotateReportFromOperations(report: FinfocusReport): FinfocusReport {
+  const resources = (report.resources ?? report.summary?.resources ?? []).map((resource) =>
+    resource.operation ? { ...resource, change: resource.operation } : resource,
+  );
+  return { ...report, resources };
+}
+
 export function annotateReportFromPlan(
   report: FinfocusReport,
   planPath: string | undefined,
@@ -165,7 +199,7 @@ export function annotateReportFromPlan(
     parsed = JSON.parse(fs.readFileSync(planPath, 'utf8'));
   } catch (error) {
     core.warning(
-      `Could not read Pulumi plan for change and tag grouping: ${error instanceof Error ? error.message : String(error)}`,
+      `Could not read Pulumi plan for change and tag grouping: ${jsonErrorWithoutExcerpt(error)}`,
     );
     return report;
   }
@@ -320,11 +354,12 @@ export function formatDisplaySections(
   report: FinfocusReport,
   config: ActionConfiguration,
   currency: string,
-): { resourceTable: string; groupTable: string } {
+): { resourceTable: string; groupTable: string; filteredResources: FinfocusResource[] } {
   const resources = report.resources ?? report.summary?.resources ?? [];
   const selection = selectResources(resources, config);
   const notes = displayNotes(selection, config, currency);
   return {
+    filteredResources: selection.grouped,
     resourceTable: formatResourceTable(selection.shown, config, currency, notes, report),
     groupTable: formatGroupTable(selection, config, currency),
   };
@@ -394,14 +429,14 @@ function formatResourceTable(
       : '| :--- | :--- | ---: |';
   const rows = shown
     .map((resource) => {
-      const name = cell(resourceName(resource.resourceId));
-      const type = cell(resource.resourceType);
+      const name = markdownTableCell(resourceName(resource.resourceId));
+      const type = markdownTableCell(resource.resourceType);
       const cost = `${resource.monthly.toFixed(2)} ${currency}`;
       if (showChange) {
         return `| ${name} | ${type} | ${changeLabel(resource.change)} | ${cost} |`;
       }
       if (detailed) {
-        const resourceNotes = resource.notes ? cell(resource.notes) : '';
+        const resourceNotes = resource.notes ? markdownTableCell(resource.notes) : '';
         return `| ${name} | ${type} | ${cost} | ${resourceNotes} |`;
       }
       return `| ${name} | ${type} | ${cost} |`;
@@ -433,7 +468,9 @@ function netChangeRow(report: FinfocusReport, currency: string, showChange: bool
   if (!showChange) {
     return '';
   }
-  return `\n| **Net change** | | | ${amount} |`;
+  const beforeNote = unpricedBeforeNote(unpricedBeforeCounts(report));
+  const suffix = beforeNote ? ` (${beforeNote})` : '';
+  return `\n| **Net change** | | | ${amount}${suffix} |`;
 }
 
 function formatGroupTable(
@@ -450,7 +487,10 @@ function formatGroupTable(
     return '';
   }
   const rows = grouped
-    .map((row) => `| ${cell(row.key)} | ${row.monthly.toFixed(2)} ${currency} | ${row.count} |`)
+    .map(
+      (row) =>
+        `| ${markdownTableCell(row.key)} | ${row.monthly.toFixed(2)} ${currency} | ${row.count} |`,
+    )
     .join('\n');
   const total = grouped.reduce((sum, row) => sum + row.monthly, 0);
   const count = grouped.reduce((sum, row) => sum + row.count, 0);
@@ -555,10 +595,10 @@ function changeLabel(op: string | undefined): string {
     case 'delete-replaced':
       return '🔁 Replace';
     default:
-      return op ? cell(op) : '';
+      return op ? markdownTableCell(op) : '';
   }
 }
 
-function cell(value: string): string {
+export function markdownTableCell(value: string): string {
   return value.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
 }

@@ -2,17 +2,58 @@ import * as core from '@actions/core';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { ActionConfiguration, BudgetConfiguration, BudgetAlert } from './types.js';
+import { ActionConfiguration, BudgetConfiguration, BudgetScope } from './types.js';
+import { parseBudgetAlerts } from './budget-alerts.js';
 import { parseHujson } from './hujson.js';
+import { SCORING_PLUGIN } from './scoring.js';
 
 export interface IConfigManager {
   writeConfig(config: ActionConfiguration): Promise<void>;
-  writeScoringConfig(config: ActionConfiguration): Promise<void>;
+  writeScoringConfig(config: ActionConfiguration): Promise<string | undefined>;
 }
 
 type JsonObject = Record<string, unknown>;
 
 const CONFIG_FILE = 'config.hujson';
+
+/**
+ * Parses the `budget-scope` input. Empty or omitted defaults to `'plan'`.
+ * Throws on any value other than `'plan'` or `'stack'`.
+ */
+export function parseBudgetScope(value: string): BudgetScope {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === '' || normalized === 'plan') {
+    return 'plan';
+  }
+  if (normalized === 'stack') {
+    return 'stack';
+  }
+  throw new Error(`Invalid budget-scope "${value}". Supported values: plan, stack.`);
+}
+
+/**
+ * Rejects `budget-scope: stack` with inputs that do not report a Pulumi stack total.
+ */
+export function validateBudgetScope(config: ActionConfiguration): void {
+  if (config.budgetScope !== 'stack') {
+    return;
+  }
+  if (config.terraformPlanJsonPath) {
+    throw new Error(
+      'budget-scope "stack" is not supported with terraform-plan-json: Terraform plans do not report a Pulumi stack total.',
+    );
+  }
+  if (config.terraformStatePath) {
+    throw new Error(
+      'budget-scope "stack" is not supported with terraform-state: Terraform state does not report a Pulumi stack total.',
+    );
+  }
+  if (config.stateOnly) {
+    throw new Error(
+      'budget-scope "stack" is not supported with state-only: state-only mode does not report a Pulumi stack total.',
+    );
+  }
+}
 
 export class ConfigManager implements IConfigManager {
   async writeConfig(config: ActionConfiguration): Promise<void> {
@@ -39,29 +80,34 @@ export class ConfigManager implements IConfigManager {
   }
 
   /**
-   * Opt in to Jev recommendation scoring. finfocus reads `scoring.enabled` and
-   * `scoring.plugin` from config.hujson. The action does not write
-   * TYPESAFE_API_KEY; the workflow must pass that secret in the environment.
-   * An existing scoring section is left unchanged.
+   * Opt in to recommendation scoring with the scorer plugin. finfocus reads
+   * `scoring.enabled` and `scoring.plugin` from config.hujson. The action does
+   * not write SCORER_API_KEY; the workflow passes it in the environment. An
+   * existing scoring section is left unchanged.
+   *
+   * @returns the plugin in effect: scorer when written, the existing section's
+   *   `plugin`, or undefined when scoring is off or the section names none.
    */
-  async writeScoringConfig(config: ActionConfiguration): Promise<void> {
+  async writeScoringConfig(config: ActionConfiguration): Promise<string | undefined> {
     if (!config.enableJevScoring) {
-      return;
+      return undefined;
     }
 
     const document = this.readDocument();
     if ('scoring' in document) {
       core.info(`scoring section already present in ${CONFIG_FILE}; leaving it unchanged`);
-      return;
+      const existing = isJsonObject(document.scoring) ? document.scoring.plugin : undefined;
+      return typeof existing === 'string' ? existing : undefined;
     }
 
     document.scoring = {
       enabled: true,
-      plugin: 'jev',
+      plugin: SCORING_PLUGIN,
       identifier_mode: 'pseudonymized',
     };
     this.writeDocument(document);
-    core.info('Jev scoring configuration written (scoring.plugin: jev)');
+    core.info(`Scoring configuration written (scoring.plugin: ${SCORING_PLUGIN})`);
+    return SCORING_PLUGIN;
   }
 
   /**
@@ -169,7 +215,7 @@ export class ConfigManager implements IConfigManager {
     const amount = config.budgetAmount || 0;
     const currency = config.budgetCurrency || 'USD';
     const period = this.validatePeriod(config.budgetPeriod || 'monthly');
-    const alerts = this.parseAlerts(config.budgetAlerts);
+    const alerts = parseBudgetAlerts(config.budgetAlerts);
 
     return {
       amount,
@@ -188,52 +234,6 @@ export class ConfigManager implements IConfigManager {
       return 'monthly';
     }
     return period as 'monthly' | 'quarterly' | 'yearly';
-  }
-
-  private parseAlerts(alertsInput?: string): BudgetAlert[] {
-    const defaultAlerts: BudgetAlert[] = [
-      { threshold: 80, type: 'actual' },
-      { threshold: 100, type: 'forecasted' },
-    ];
-
-    if (!alertsInput || alertsInput.trim() === '') {
-      return defaultAlerts;
-    }
-
-    try {
-      const parsed = JSON.parse(alertsInput) as BudgetAlert[];
-
-      if (!Array.isArray(parsed)) {
-        core.warning('Budget alerts must be an array. Using default alerts.');
-        return defaultAlerts;
-      }
-
-      const validAlerts = parsed.filter((alert) => {
-        if (typeof alert.threshold !== 'number' || alert.threshold <= 0) {
-          core.warning(`Invalid alert threshold: ${alert.threshold}. Skipping.`);
-          return false;
-        }
-        if (alert.type !== 'actual' && alert.type !== 'forecasted') {
-          core.warning(
-            `Invalid alert type: ${alert.type}. Must be "actual" or "forecasted". Skipping.`,
-          );
-          return false;
-        }
-        return true;
-      });
-
-      if (validAlerts.length === 0) {
-        core.warning('No valid alerts found. Using default alerts.');
-        return defaultAlerts;
-      }
-
-      return validAlerts;
-    } catch (err) {
-      core.warning(
-        `Failed to parse budget alerts JSON: ${err instanceof Error ? err.message : String(err)}. Using default alerts.`,
-      );
-      return defaultAlerts;
-    }
   }
 }
 

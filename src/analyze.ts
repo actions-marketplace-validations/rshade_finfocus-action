@@ -7,6 +7,7 @@ import * as os from 'os';
 import {
   IAnalyzer,
   FinfocusReport,
+  FinfocusResource,
   ActionConfiguration,
   RecommendationsReport,
   ActualCostReport,
@@ -14,10 +15,14 @@ import {
   EstimateReport,
   EstimateSpec,
   ClusterReport,
+  ForecastDocument,
   StateOnlyReport,
+  AnomalyReport,
   isV041Diff,
 } from './types.js';
-import { parseErrorEnvelope, formatEnvelopeError } from './errors.js';
+import { executeForecast } from './forecast.js';
+import { parseErrorEnvelope, formatEnvelopeError, jsonErrorWithoutExcerpt } from './errors.js';
+import { executeAnomalies } from './anomalies.js';
 import {
   executeCluster,
   executeRecommendationLifecycle,
@@ -26,6 +31,20 @@ import {
   recommendationArgs,
 } from './v04.js';
 import { filterArgs } from './display.js';
+import { monthlyTotals, pricedResources } from './totals.js';
+import {
+  ProjectedInputKind,
+  projectedInputDocumentError,
+  projectedInputArgs,
+  resolveProjectedInput,
+} from './projected-input.js';
+import { failedScoringWarnings } from './scoring.js';
+import { supportsLanguageHost } from './install.js';
+import { parseBudgetAlerts } from './budget-alerts.js';
+import { buildBudgetStatus } from './budget-status.js';
+
+const LEGACY_POLICY_ENTRY = 'pulumi-analyzer-policy-finfocus';
+const LANGUAGE_HOST_ENTRY = 'pulumi-language-finfocus';
 
 const CARBON_UNIT_TO_KG = new Map<string, number>([
   ['g', 0.001],
@@ -54,27 +73,197 @@ export function normalizeCarbonToKg(value: number, unit: string | undefined): nu
   return factor === undefined ? undefined : value * factor;
 }
 
+/**
+ * Sums the carbon footprint (in kgCO2e) across the given resources.
+ * Resources without a carbon footprint (or with value 0) add nothing.
+ * Unrecognized units or invalid values are skipped with a warning when `warn` is true.
+ */
+export function sumCarbonFootprint(resources: FinfocusResource[], warn: boolean = true): number {
+  let totalCO2e = 0;
+
+  for (const resource of resources) {
+    const footprint = resource.sustainability?.carbon_footprint;
+    if (footprint?.value === undefined || footprint.value === null || footprint.value === 0) {
+      continue;
+    }
+    const kg = normalizeCarbonToKg(footprint.value, footprint.unit);
+    if (kg === undefined) {
+      if (warn) {
+        const reason =
+          Number.isFinite(footprint.value) && footprint.value >= 0
+            ? `unrecognized unit "${footprint.unit}"`
+            : 'invalid value';
+        core.warning(
+          `Skipping carbon footprint of ${resource.resourceType ?? 'resource'} ${resource.resourceId ?? ''}: ${reason} (value ${footprint.value}, unit "${footprint.unit}")`,
+        );
+      }
+      continue;
+    }
+    totalCO2e += kg;
+  }
+
+  return totalCO2e;
+}
+
+/** Whether the after side can be compared with a before side. A delete has none. */
+function hasUsableAfterCarbon(resource: FinfocusResource): boolean {
+  if ((resource.operation ?? resource.change) === 'delete') {
+    return true;
+  }
+  const after = resource.sustainability?.carbon_footprint;
+  if (after?.value === undefined || after.value === null) {
+    return false;
+  }
+  return after.value === 0 || normalizeCarbonToKg(after.value, after.unit) !== undefined;
+}
+
+/**
+ * Whether finfocus has no carbon data for a changed resource, before or after,
+ * as for an IAM role. Any error other than "no cost data" means the footprint is
+ * unknown, not absent.
+ */
+function hasNoCarbonData(resource: FinfocusResource): boolean {
+  return (
+    typeof resource.sustainability?.carbon_footprint?.value !== 'number' &&
+    typeof resource.beforeSustainability?.carbon_footprint?.value !== 'number' &&
+    [resource.error, resource.beforeError].every((error) => !error || error.code === 'NO_COST_DATA')
+  );
+}
+
+/**
+ * Computes the plan-level carbon footprint diff (after minus before, in kgCO2e)
+ * from finfocus v0.5.16+ `beforeSustainability` entries.
+ *
+ * Returns `undefined` when:
+ * - No plan resource carries `beforeSustainability` (older finfocus < v0.5.16).
+ * - Any carbon footprint, before or after, is missing where the other side has
+ *   one, or has an unknown unit or invalid value.
+ *
+ * A changed resource with no carbon data on either side adds 0.
+ *
+ * For `create` resources in a report that uses `beforeSustainability`, before-side
+ * carbon is treated as 0, and a create without carbon data adds 0, unless no
+ * create in the plan has any. `same` rows and unchanged stack resources contribute 0
+ * to the diff.
+ */
+function calculateCarbonDiff(
+  planResources: FinfocusResource[],
+  planAfterCO2e: number,
+  supportsBefore: boolean,
+): number | undefined {
+  const hasAnyBefore = planResources.some(
+    (resource) =>
+      resource.beforeSustainability !== undefined && resource.beforeSustainability !== null,
+  );
+  // Creates have a known zero baseline even though the CLI omits their old metrics.
+  const hasCreateWithCarbon = planResources.some(
+    (resource) =>
+      (resource.operation ?? resource.change) === 'create' &&
+      typeof resource.sustainability?.carbon_footprint?.value === 'number',
+  );
+  if (!hasAnyBefore && !(supportsBefore && hasCreateWithCarbon)) {
+    return undefined;
+  }
+
+  let planBeforeCO2e = 0;
+  let withoutCarbonData = 0;
+  for (const resource of planResources) {
+    const label = `${resource.resourceType ?? 'resource'} ${resource.resourceId ?? ''}`.trim();
+    const before = resource.beforeSustainability;
+
+    if ((resource.operation ?? resource.change) === 'same') {
+      planBeforeCO2e += sumCarbonFootprint([resource], false);
+      continue;
+    }
+    if (hasNoCarbonData(resource)) {
+      withoutCarbonData += 1;
+      continue;
+    }
+    if (!hasUsableAfterCarbon(resource)) {
+      core.warning(
+        `Cannot calculate carbon diff: ${label} has no usable carbon footprint after the change. Skipping carbon diff.`,
+      );
+      return undefined;
+    }
+
+    if (before === undefined || before === null) {
+      const op = resource.operation ?? resource.change;
+      if (op === 'create') {
+        continue;
+      }
+      core.warning(
+        `Cannot calculate carbon diff: partial beforeSustainability data — non-create resource ${label} is missing beforeSustainability. Skipping carbon diff.`,
+      );
+      return undefined;
+    }
+
+    const footprint = before.carbon_footprint;
+    if (footprint?.value === undefined || footprint.value === null) {
+      core.warning(
+        `Cannot calculate carbon diff: beforeSustainability for ${label} has no carbon_footprint value. Skipping carbon diff.`,
+      );
+      return undefined;
+    }
+    if (footprint.value === 0) {
+      continue;
+    }
+    const kg = normalizeCarbonToKg(footprint.value, footprint.unit);
+    if (kg === undefined) {
+      const reason =
+        Number.isFinite(footprint.value) && footprint.value >= 0
+          ? `unrecognized unit "${footprint.unit}"`
+          : 'invalid value';
+      core.warning(
+        `Cannot calculate carbon diff: beforeSustainability carbon_footprint for ${label} has ${reason} (value ${footprint.value}, unit "${footprint.unit}"). Skipping carbon diff.`,
+      );
+      return undefined;
+    }
+    planBeforeCO2e += kg;
+  }
+
+  if (withoutCarbonData > 0) {
+    core.info(
+      `Carbon change does not count ${withoutCarbonData} changed resource(s) with no carbon data before or after.`,
+    );
+  }
+  return planAfterCO2e - planBeforeCO2e;
+}
+
+const INPUT_LABELS: Record<ProjectedInputKind, string> = {
+  'pulumi-plan': 'Pulumi plan file',
+  'terraform-plan': 'Terraform plan file',
+  'terraform-state': 'Terraform state file',
+};
+
+const MISSING_INPUT_HINTS: Record<ProjectedInputKind, (inputPath: string) => string> = {
+  'pulumi-plan': (inputPath) => ` Make sure to run 'pulumi preview --json > ${inputPath}' first.`,
+  'terraform-plan': (inputPath) =>
+    ` Run \`terraform show -json tfplan > ${inputPath}\` (or \`tofu show -json\`) first.`,
+  'terraform-state': () => '',
+};
+
 export class Analyzer implements IAnalyzer {
   async runAnalysis(planPath: string, config?: ActionConfiguration): Promise<FinfocusReport> {
     const debug = config?.debug === true;
 
-    // finfocus accepts either --pulumi-json or --terraform-state (mutually
-    // exclusive). terraform-state takes precedence when configured; the plan
-    // path input always has a default, so only warn when a plan file actually
-    // exists on disk alongside the state file.
-    const terraformStatePath = config?.terraformStatePath || '';
-    const inputPath = terraformStatePath || planPath;
-    const inputFlag = terraformStatePath ? '--terraform-state' : '--pulumi-json';
-    if (terraformStatePath && fs.existsSync(planPath)) {
+    const input = resolveProjectedInput({
+      pulumiPlanJsonPath: planPath,
+      terraformStatePath: config?.terraformStatePath,
+      terraformPlanJsonPath: config?.terraformPlanJsonPath,
+    });
+    const inputPath = input.path;
+    const isTerraformState = input.kind === 'terraform-state';
+    const label = INPUT_LABELS[input.kind];
+    if (isTerraformState && fs.existsSync(planPath)) {
       core.warning(
-        `Both pulumi-plan-json ("${planPath}") and terraform-state ("${terraformStatePath}") ` +
+        `Both pulumi-plan-json ("${planPath}") and terraform-state ("${inputPath}") ` +
           `are present; finfocus treats them as mutually exclusive. Using --terraform-state.`,
       );
     }
 
     if (debug) {
       core.info(`=== Analyzer: Running cost analysis ===`);
-      core.info(`  Input file path: ${inputPath} (${inputFlag})`);
+      core.info(`  Input file path: ${inputPath} (${input.flag})`);
       core.info(`  Absolute path: ${path.resolve(inputPath)}`);
     }
 
@@ -94,10 +283,7 @@ export class Analyzer implements IAnalyzer {
         }
       }
       throw new Error(
-        terraformStatePath
-          ? `Terraform state file not found: ${inputPath}.`
-          : `Pulumi plan file not found: ${inputPath}. ` +
-              `Make sure to run 'pulumi preview --json > ${inputPath}' first.`,
+        `${label} not found: ${inputPath}.${MISSING_INPUT_HINTS[input.kind](inputPath)}`,
       );
     }
 
@@ -109,40 +295,38 @@ export class Analyzer implements IAnalyzer {
 
     if (planStats.size === 0) {
       core.error(`  Input file is EMPTY`);
-      throw new Error(
-        terraformStatePath
-          ? `Terraform state file is empty: ${inputPath}`
-          : `Pulumi plan file is empty: ${inputPath}`,
-      );
+      throw new Error(`${label} is empty: ${inputPath}`);
     }
 
     const planContent = fs.readFileSync(inputPath, 'utf8');
     if (debug) {
       core.info(`  Input file content length: ${planContent.length} chars`);
-
-      if (planContent.length < 5000) {
-        core.info(`  Input file content:\n${planContent}`);
-      } else {
-        core.info(`  Input file first 2000 chars:\n${planContent.substring(0, 2000)}`);
-        core.info(`  ... (truncated, total ${planContent.length} chars)`);
-      }
     }
 
+    let parsedInput: unknown;
     try {
-      JSON.parse(planContent);
+      parsedInput = JSON.parse(planContent);
       if (debug) core.info(`  Input file is valid JSON`);
     } catch (parseErr) {
+      const reason = jsonErrorWithoutExcerpt(parseErr);
       core.error(`  Input file is NOT valid JSON`);
-      core.error(
-        `  JSON parse error: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
-      );
-      throw new Error(
-        `Input file is not valid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
-        { cause: parseErr },
-      );
+      core.error(`  JSON parse error: ${reason}`);
+      if (input.kind === 'terraform-plan') {
+        throw new Error(
+          `Terraform plan file ${inputPath} is not JSON. Pass the output of ` +
+            '`terraform show -json tfplan` (or `tofu show -json tfplan`), not the binary plan file.',
+          { cause: parseErr },
+        );
+      }
+      throw new Error(`Input file is not valid JSON: ${reason}`, { cause: parseErr });
     }
 
-    const args = ['cost', 'projected', inputFlag, inputPath, '--output', 'json'];
+    const documentError = projectedInputDocumentError(input, parsedInput);
+    if (documentError) {
+      throw new Error(documentError);
+    }
+
+    const args = ['cost', 'projected', ...projectedInputArgs(input), '--output', 'json'];
     args.push(...filterArgs(config?.resourceFilters));
 
     // Add utilization flag if provided and different from default
@@ -232,40 +416,30 @@ export class Analyzer implements IAnalyzer {
     }
   }
 
-  calculateSustainabilityMetrics(report: FinfocusReport): {
+  calculateSustainabilityMetrics(
+    report: FinfocusReport,
+    supportsBefore = false,
+  ): {
     totalCO2e: number;
     totalCO2eDiff?: number;
     carbonIntensity: number;
   } {
-    let totalCO2e = 0;
+    const planResources = report.resources ?? report.summary?.resources ?? [];
+    const totalCO2e = sumCarbonFootprint(pricedResources(report));
+    const planAfterCO2e =
+      monthlyTotals(report).stack !== undefined
+        ? sumCarbonFootprint(planResources, false)
+        : totalCO2e;
+    const totalCO2eDiff = calculateCarbonDiff(planResources, planAfterCO2e, supportsBefore);
 
-    const resources = report.resources ?? report.summary?.resources ?? [];
-    for (const resource of resources) {
-      const footprint = resource.sustainability?.carbon_footprint;
-      if (footprint?.value === undefined || footprint.value === null || footprint.value === 0) {
-        continue;
-      }
-      const kg = normalizeCarbonToKg(footprint.value, footprint.unit);
-      if (kg === undefined) {
-        const reason =
-          Number.isFinite(footprint.value) && footprint.value >= 0
-            ? `unrecognized unit "${footprint.unit}"`
-            : 'invalid value';
-        core.warning(
-          `Skipping carbon footprint of ${resource.resourceType ?? 'resource'} ${resource.resourceId ?? ''}: ${reason} (value ${footprint.value}, unit "${footprint.unit}")`,
-        );
-        continue;
-      }
-      totalCO2e += kg;
-    }
-
-    // finfocus projected JSON has a per-resource footprint and no carbon diff.
-    // Leave totalCO2eDiff unset instead of reporting a fake 0 kg change.
-    const totalCost = report.summary?.totalMonthly ?? report.projected_monthly_cost ?? 0;
+    // Both the footprint and displayed cost cover the same resources (plan plus
+    // unchanged stack resources when the stack total is used).
+    const totalCost = monthlyTotals(report).displayed;
     const carbonIntensity = totalCost > 0 ? (totalCO2e * 1000) / totalCost : 0;
 
     return {
       totalCO2e,
+      totalCO2eDiff,
       carbonIntensity,
     };
   }
@@ -275,27 +449,31 @@ export class Analyzer implements IAnalyzer {
     config?: ActionConfiguration,
   ): Promise<RecommendationsReport> {
     const debug = config?.debug === true;
+    const input = resolveProjectedInput({
+      pulumiPlanJsonPath: planPath,
+      terraformPlanJsonPath: config?.terraformPlanJsonPath,
+    });
+    const label = INPUT_LABELS[input.kind];
 
-    if (!fs.existsSync(planPath)) {
-      throw new Error(`Pulumi plan file not found: ${planPath}`);
+    if (!fs.existsSync(input.path)) {
+      throw new Error(`${label} not found: ${input.path}`);
     }
 
-    const planStats = fs.statSync(planPath);
+    const planStats = fs.statSync(input.path);
     if (planStats.size === 0) {
-      throw new Error(`Pulumi plan file is empty: ${planPath}`);
+      throw new Error(`${label} is empty: ${input.path}`);
     }
 
-    const planContent = fs.readFileSync(planPath, 'utf8');
+    const planContent = fs.readFileSync(input.path, 'utf8');
     try {
       JSON.parse(planContent);
     } catch (parseErr) {
-      throw new Error(
-        `Pulumi plan file is not valid JSON: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
-        { cause: parseErr },
-      );
+      throw new Error(`${label} is not valid JSON: ${jsonErrorWithoutExcerpt(parseErr)}`, {
+        cause: parseErr,
+      });
     }
 
-    const args = recommendationArgs(planPath, config);
+    const args = recommendationArgs(input, config);
     if (debug) {
       core.info(`=== Running finfocus recommendations command ===`);
       core.info(`  Command: finfocus ${args.join(' ')}`);
@@ -327,6 +505,9 @@ export class Analyzer implements IAnalyzer {
         finfocus?: RecommendationsReport;
       };
       const report = hideDismissedRecommendations(parsed.finfocus ?? parsed, config);
+      for (const warning of failedScoringWarnings(report)) {
+        core.warning(`finfocus scoring: ${warning}`);
+      }
       if (debug) {
         core.info(`  Parsed recommendations successfully`);
         core.info(`  Total recommendations: ${report.summary.total_count}`);
@@ -355,6 +536,21 @@ export class Analyzer implements IAnalyzer {
 
   async runStateOnly(config: ActionConfiguration): Promise<StateOnlyReport> {
     return executeStateOnly(config);
+  }
+
+  async runForecast(
+    planPath: string,
+    config: ActionConfiguration,
+    version: string,
+  ): Promise<ForecastDocument> {
+    return executeForecast(planPath, config, version);
+  }
+
+  async runAnomalies(
+    config: ActionConfiguration,
+    installedVersion?: string,
+  ): Promise<AnomalyReport | undefined> {
+    return executeAnomalies(config, installedVersion);
   }
 
   async applyRecommendationLifecycle(
@@ -710,7 +906,7 @@ export class Analyzer implements IAnalyzer {
     // 3. Create PulumiPolicy.yaml
     const policyYamlPath = path.join(policyPackDir, 'PulumiPolicy.yaml');
     if (debug) core.info(`  Writing PulumiPolicy.yaml to: ${policyYamlPath}`);
-    // The runtime 'finfocus' tells Pulumi to look for 'pulumi-analyzer-policy-finfocus'
+    // The runtime 'finfocus' tells Pulumi which binary names to look for (see step 4)
     const policyYamlContent = `runtime: finfocus\nname: finfocus\nversion: ${version}\n`;
     fs.writeFileSync(policyYamlPath, policyYamlContent);
 
@@ -718,15 +914,26 @@ export class Analyzer implements IAnalyzer {
     const finfocusBinary = await this.findBinary('finfocus', debug);
     if (debug) core.info(`  Source binary: ${finfocusBinary}`);
 
-    // The binary MUST be named 'pulumi-analyzer-policy-finfocus' for the 'finfocus' runtime
-    const policyBinaryPath = path.join(policyPackDir, 'pulumi-analyzer-policy-finfocus');
-
-    if (debug) core.info(`  Installing policy binary to: ${policyBinaryPath}`);
-    fs.copyFileSync(finfocusBinary, policyBinaryPath);
-    fs.chmodSync(policyBinaryPath, 0o755);
+    // Pulumi before 3.270 launches 'pulumi-analyzer-policy-finfocus' for the 'finfocus'
+    // runtime; 3.270+ launches the language host 'pulumi-language-finfocus' instead.
+    const entries = this.policyPackEntries(version);
+    for (const entry of entries) {
+      const entryPath = path.join(policyPackDir, entry);
+      if (debug) core.info(`  Installing policy binary to: ${entryPath}`);
+      // copyFileSync writes through an existing symlink (finfocus analyzer install
+      // creates them), which would overwrite the binary it points to.
+      fs.rmSync(entryPath, { force: true });
+      fs.copyFileSync(finfocusBinary, entryPath);
+      fs.chmodSync(entryPath, 0o755);
+    }
+    // A language host left by an earlier run with a newer finfocus would be what Pulumi
+    // 3.270+ launches, so remove it when this version cannot serve as one.
+    if (!entries.includes(LANGUAGE_HOST_ENTRY)) {
+      fs.rmSync(path.join(policyPackDir, LANGUAGE_HOST_ENTRY), { force: true });
+    }
 
     // 5. Configure Environment
-    // - Add to PATH so Pulumi can find the binary named 'pulumi-analyzer-policy-finfocus'
+    // - Add to PATH so Pulumi can find the policy pack binaries
     if (debug) {
       core.info(`  Adding ${policyPackDir} to PATH`);
       core.addPath(policyPackDir);
@@ -773,99 +980,48 @@ export class Analyzer implements IAnalyzer {
       core.info('=== Calculating budget status ===');
     }
 
-    // Extract projected monthly cost from report
-    const projectedCost = report.summary?.totalMonthly ?? report.projected_monthly_cost ?? 0;
     const currency = config.budgetCurrency || 'USD';
+    const totals = monthlyTotals(report);
+    let projectedCost = totals.displayed;
+    if (totals.stack !== undefined && totals.currency !== currency) {
+      core.warning(
+        `The stack total is in ${totals.currency} and the budget in ${currency}, so the budget status uses the plan total.`,
+      );
+      projectedCost = totals.plan;
+    }
     const period = config.budgetPeriod || 'monthly';
-    const amount = config.budgetAmount;
+    const alerts = parseBudgetAlerts(config.budgetAlerts, () => {});
+    const status = buildBudgetStatus(
+      { amount: config.budgetAmount, currency, period },
+      alerts,
+      projectedCost,
+    );
 
     if (debug) {
-      core.info(`  Budget amount: ${amount} ${currency}/${period}`);
+      core.info(`  Budget amount: ${config.budgetAmount} ${currency}/${period}`);
       core.info(`  Projected cost: ${projectedCost} ${currency}`);
+      core.info(`  Spent: ${status.spent?.toFixed(2)} ${currency}`);
+      core.info(`  Remaining: ${status.remaining?.toFixed(2)} ${currency}`);
+      core.info(`  Percent used: ${status.percentUsed?.toFixed(1)}%`);
+      status.alerts
+        ?.filter((alert) => alert.triggered)
+        .forEach((alert) => core.info(`  Alert triggered: ${alert.threshold}% (${alert.type})`));
     }
 
-    // Calculate spent, remaining, and percentage
-    const spent = projectedCost;
-    const remaining = amount - spent;
-    const percentUsed = amount > 0 ? (spent / amount) * 100 : 0;
-
-    if (debug) {
-      core.info(`  Spent: ${spent.toFixed(2)} ${currency}`);
-      core.info(`  Remaining: ${remaining.toFixed(2)} ${currency}`);
-      core.info(`  Percent used: ${percentUsed.toFixed(1)}%`);
-    }
-
-    // Parse and evaluate alerts
-    const alertsConfig = this.parseAlerts(config.budgetAlerts);
-    const alerts = alertsConfig.map((alert) => {
-      const triggered = percentUsed >= alert.threshold;
-      if (debug && triggered) {
-        core.info(`  Alert triggered: ${alert.threshold}% (${alert.type})`);
-      }
-      return {
-        threshold: alert.threshold,
-        type: alert.type,
-        triggered,
-      };
-    });
-
-    return {
-      configured: true,
-      amount,
-      currency,
-      period,
-      spent,
-      remaining,
-      percentUsed,
-      alerts: alerts.length > 0 ? alerts : undefined,
-    };
+    return status;
   }
 
-  private parseAlerts(alertsInput?: string): Array<{ threshold: number; type: string }> {
-    // Default alerts if none provided
-    const defaultAlerts = [
-      { threshold: 80, type: 'actual' },
-      { threshold: 100, type: 'forecasted' },
-    ];
-
-    if (!alertsInput || alertsInput.trim() === '') {
-      return defaultAlerts;
-    }
-
-    try {
-      const parsed = JSON.parse(alertsInput) as Array<{ threshold: number; type: string }>;
-
-      if (!Array.isArray(parsed)) {
-        core.warning('Budget alerts must be an array. Using default alerts.');
-        return defaultAlerts;
-      }
-
-      const validAlerts = parsed.filter((alert) => {
-        if (typeof alert.threshold !== 'number' || alert.threshold <= 0) {
-          core.warning(`Invalid alert threshold: ${alert.threshold}. Skipping.`);
-          return false;
-        }
-        if (alert.type !== 'actual' && alert.type !== 'forecasted') {
-          core.warning(
-            `Invalid alert type: ${alert.type}. Must be "actual" or "forecasted". Skipping.`,
-          );
-          return false;
-        }
-        return true;
-      });
-
-      if (validAlerts.length === 0) {
-        core.warning('No valid alerts found. Using default alerts.');
-        return defaultAlerts;
-      }
-
-      return validAlerts;
-    } catch (err) {
+  private policyPackEntries(version: string): string[] {
+    if (!/^v?\d+\.\d+\.\d+$/.test(version)) {
       core.warning(
-        `Failed to parse budget alerts JSON: ${err instanceof Error ? err.message : String(err)}. Using default alerts.`,
+        `Could not determine the finfocus version ("${version}"); installing ${LANGUAGE_HOST_ENTRY} ` +
+          `for Pulumi 3.270+. finfocus before v0.5.4 cannot run under that name.`,
       );
-      return defaultAlerts;
+      return [LEGACY_POLICY_ENTRY, LANGUAGE_HOST_ENTRY];
     }
+    return supportsLanguageHost(version)
+      ? [LEGACY_POLICY_ENTRY, LANGUAGE_HOST_ENTRY]
+      : [LEGACY_POLICY_ENTRY];
   }
 
   private async findBinary(name: string, debug: boolean): Promise<string> {

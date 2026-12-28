@@ -9,10 +9,79 @@ import { IInstaller, ActionConfiguration } from './types.js';
 const REPO_OWNER = 'rshade';
 const REPO_NAME = 'finfocus';
 
+const MAX_RATE_LIMIT_RETRIES = 3;
+const BASE_RETRY_DELAY_MS = 1000;
+const MAX_RETRY_DELAY_MS = 10_000;
+
+const RELEASE_LOOKUP_WORKAROUNDS =
+  'Set github-token to authenticate the GitHub API request, ' +
+  'or pin finfocus-version (for example, v0.5.12) to skip the release lookup.';
+
+function getRetryDelayMs(response: Response, attempt: number): number {
+  const retryAfter = response.headers?.get?.('retry-after');
+  if (retryAfter) {
+    const seconds = Number(retryAfter.trim());
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.ceil(seconds * 1000), MAX_RETRY_DELAY_MS);
+    }
+    const retryDateMs = Date.parse(retryAfter);
+    if (!Number.isNaN(retryDateMs)) {
+      const deltaMs = Math.max(0, retryDateMs - Date.now());
+      return Math.min(deltaMs, MAX_RETRY_DELAY_MS);
+    }
+  }
+  return Math.min(BASE_RETRY_DELAY_MS * Math.pow(2, attempt), MAX_RETRY_DELAY_MS);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Oldest finfocus release the action installs. v0.5.0 renamed the scoring
+ * plugin to scorer, and the action configures only scorer.
+ */
+export const MIN_FINFOCUS_VERSION = '0.5.0';
+
 /**
  * Minimum finfocus version that supports exit codes for budget threshold checks.
  */
 const EXIT_CODE_MIN_VERSION = '0.2.5';
+
+/**
+ * Minimum finfocus version that ships `cost forecast`.
+ */
+const FORECAST_MIN_VERSION = '0.4.5';
+
+/**
+ * Minimum finfocus version that supports `--pulumi-state` and `--terraform-plan`
+ * on `cost forecast`.
+ */
+const FORECAST_STATE_FLAG_MIN_VERSION = '0.5.4';
+
+/**
+ * Minimum finfocus version that answers as `pulumi-language-finfocus`, the language host
+ * Pulumi 3.270+ launches for policy packs (rshade/finfocus#1917).
+ */
+const LANGUAGE_HOST_MIN_VERSION = '0.5.4';
+
+/** finfocus versions that inputs newer than the v0.5.0 floor need. */
+const INPUT_MIN_VERSIONS = {
+  /**
+   * `cost projected --terraform-plan`. The flag exists from v0.5.2, but v0.5.2 and
+   * v0.5.3 print plain text instead of JSON for a plan with no changes.
+   */
+  'terraform-plan-json': '0.5.4',
+  /** The `stack` block of `cost projected`. */
+  'budget-scope': '0.5.3',
+  /** `cost push` (rshade/finfocus#2360). */
+  'push-costs': '0.5.12',
+} as const;
+
+export type VersionedInput = keyof typeof INPUT_MIN_VERSIONS;
+
+/** What `getFinfocusVersion` returns when `finfocus --version` cannot be read. */
+const UNKNOWN_VERSION = '0.0.0';
 
 /**
  * Get the installed finfocus version by running `finfocus --version`.
@@ -26,9 +95,9 @@ export async function getFinfocusVersion(): Promise<string> {
     });
     // Parse "finfocus v0.2.5" or "finfocus 0.2.5" format
     const match = output.stdout.match(/v?(\d+\.\d+\.\d+)/);
-    return match ? match[1] : '0.0.0';
+    return match ? match[1] : UNKNOWN_VERSION;
   } catch {
-    return '0.0.0';
+    return UNKNOWN_VERSION;
   }
 }
 
@@ -41,10 +110,82 @@ export function supportsExitCodes(version: string): boolean {
 }
 
 /**
+ * Check if the given version ships `finfocus cost forecast`.
+ * Requires finfocus v0.4.5 or higher. Accepts an optional leading "v".
+ */
+export function supportsForecastCommand(version: string): boolean {
+  return isAtLeastVersion(version, FORECAST_MIN_VERSION);
+}
+
+/**
+ * Check if the given version supports `--pulumi-state` and `--terraform-plan`
+ * on `finfocus cost forecast`. Requires finfocus v0.5.4 or higher.
+ */
+export function supportsForecastStateFlag(version: string): boolean {
+  return isAtLeastVersion(version, FORECAST_STATE_FLAG_MIN_VERSION);
+}
+
+/**
+ * Check if the given version can serve as the `pulumi-language-finfocus` language host.
+ * Older binaries fail when Pulumi launches them under that name, so the policy pack
+ * must not contain the entry for them. Accepts an optional leading "v".
+ */
+export function supportsLanguageHost(version: string): boolean {
+  return isAtLeastVersion(version, LANGUAGE_HOST_MIN_VERSION);
+}
+
+/** The inputs in use that need a finfocus release newer than the v0.5.0 floor. */
+export function versionedInputsInUse(
+  config: Pick<ActionConfiguration, 'terraformPlanJsonPath' | 'pushCosts' | 'budgetScope'>,
+): VersionedInput[] {
+  const inputs: VersionedInput[] = [];
+  if (config.terraformPlanJsonPath) {
+    inputs.push('terraform-plan-json');
+  }
+  if (config.pushCosts) {
+    inputs.push('push-costs');
+  }
+  if (config.budgetScope === 'stack') {
+    inputs.push('budget-scope');
+  }
+  return inputs;
+}
+
+/** The error for an input the installed finfocus is too old for, or undefined. */
+export function inputVersionError(input: VersionedInput, version: string): string | undefined {
+  const minimum = INPUT_MIN_VERSIONS[input];
+  if (isAtLeastVersion(version, minimum)) {
+    return undefined;
+  }
+  const installed = version.replace(/^v/, '');
+  const found =
+    installed === UNKNOWN_VERSION
+      ? ', and the installed finfocus version could not be read.'
+      : ` (installed v${installed}).`;
+  return (
+    `${input} needs finfocus v${minimum} or later${found} ` +
+    `Set finfocus-version to latest or v${minimum}+.`
+  );
+}
+
+/**
+ * Whether `version` (as `getFinfocusVersion` returns it, optionally with a
+ * leading "v") is `min` or later. A version that does not parse is never at
+ * least `min`, so callers treat an unknown binary as the oldest supported one.
+ */
+export function isAtLeastVersion(version: string, min: string): boolean {
+  const normalized = version.replace(/^v/, '');
+  if (!/^\d+\.\d+\.\d+$/.test(normalized)) {
+    return false;
+  }
+  return compareVersions(normalized, min) >= 0;
+}
+
+/**
  * Compare two semantic versions.
  * @returns -1 if a < b, 0 if a == b, 1 if a > b
  */
-function compareVersions(a: string, b: string): number {
+export function compareVersions(a: string, b: string): number {
   const [aMajor, aMinor, aPatch] = a.split('.').map(Number);
   const [bMajor, bMinor, bPatch] = b.split('.').map(Number);
 
@@ -59,7 +200,7 @@ function compareVersions(a: string, b: string): number {
 
 /**
  * Check if a tag name matches the stable CLI release pattern (v<major>.<minor>.<patch>).
- * Excludes prefixed tags like kubernetes-v*, jev-v*, and other non-CLI tags.
+ * Excludes prefixed tags like kubernetes-v*, scorer-v*, and other non-CLI tags.
  */
 function isStableCliRelease(tagName: string): boolean {
   return /^v\d+\.\d+\.\d+$/.test(tagName);
@@ -82,8 +223,15 @@ export class Installer implements IInstaller {
       core.info(`Installing finfocus (${version})...`);
     }
 
-    const resolvedVersion = await this.resolveVersion(version, debug);
+    const token = config?.githubToken?.trim() || undefined;
+    const resolvedVersion = await this.resolveVersion(version, debug, token);
     if (debug) core.info(`  Resolved version: ${resolvedVersion}`);
+    if (compareVersions(resolvedVersion, MIN_FINFOCUS_VERSION) < 0) {
+      throw new Error(
+        `finfocus ${resolvedVersion} is not supported. finfocus-action needs finfocus ` +
+          `v${MIN_FINFOCUS_VERSION} or later; set finfocus-version to latest or a newer release.`,
+      );
+    }
 
     if (debug) core.info(`=== Checking tool cache ===`);
     const cached = tc.find('finfocus', resolvedVersion, arch);
@@ -213,7 +361,11 @@ export class Installer implements IInstaller {
     }
   }
 
-  private async resolveVersion(version: string, debug: boolean): Promise<string> {
+  private async resolveVersion(
+    version: string,
+    debug: boolean,
+    githubToken?: string,
+  ): Promise<string> {
     if (version !== 'latest') {
       return version.replace(/^v/, '');
     }
@@ -221,15 +373,56 @@ export class Installer implements IInstaller {
     if (debug) core.info(`=== Resolving 'latest' version ===`);
     const apiUrl = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=100`;
 
-    const response = await fetch(apiUrl, {
-      headers: {
+    let useAuth = Boolean(githubToken);
+    let didFallbackAnonymous = false;
+    let rateLimitRetries = 0;
+
+    if (debug) {
+      core.info(`  github-token: ${useAuth ? '[PROVIDED]' : '[EMPTY]'}`);
+    }
+
+    let response: Response;
+    for (;;) {
+      const headers: Record<string, string> = {
         Accept: 'application/vnd.github.v3+json',
         'User-Agent': 'finfocus-action',
-      },
-    });
+      };
+      if (useAuth && githubToken) {
+        headers.Authorization = `Bearer ${githubToken}`;
+      }
+
+      response = await fetch(apiUrl, { headers });
+
+      if (response.status === 401 && useAuth && !didFallbackAnonymous) {
+        core.warning(
+          'GitHub API returned 401 for the configured github-token; retrying release lookup without authentication.',
+        );
+        useAuth = false;
+        didFallbackAnonymous = true;
+        continue;
+      }
+
+      if (
+        (response.status === 403 || response.status === 429) &&
+        rateLimitRetries < MAX_RATE_LIMIT_RETRIES
+      ) {
+        const delayMs = getRetryDelayMs(response, rateLimitRetries);
+        rateLimitRetries += 1;
+        core.warning(
+          `GitHub API returned ${response.status} (${response.statusText}); retrying release lookup ` +
+            `(${rateLimitRetries}/${MAX_RATE_LIMIT_RETRIES}) in ${delayMs}ms.`,
+        );
+        await sleep(delayMs);
+        continue;
+      }
+
+      break;
+    }
 
     if (!response.ok) {
-      throw new Error(`Failed to fetch releases: ${response.status} ${response.statusText}`);
+      throw new Error(
+        `Failed to fetch releases: ${response.status} ${response.statusText}. ${RELEASE_LOOKUP_WORKAROUNDS}`,
+      );
     }
 
     const releases = (await response.json()) as Array<{

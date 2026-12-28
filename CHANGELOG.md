@@ -1,5 +1,108 @@
 # Changelog
 
+## [3.4.0](https://github.com/rshade/finfocus-action/compare/v3.3.0...v3.4.0) (2026-12-22)
+
+
+### Added
+
+* **anomalies:** add opt-in cost anomalies section ([#222](https://github.com/rshade/finfocus-action/issues/222)) ([6dee755](https://github.com/rshade/finfocus-action/commit/6dee7557dc044d56de98c1faceb45ea9e9a52f64)), refs [#152](https://github.com/rshade/finfocus-action/issues/152)
+* **budget:** add budget-scope input for stack-level gating ([#218](https://github.com/rshade/finfocus-action/issues/218)) ([f72cac1](https://github.com/rshade/finfocus-action/commit/f72cac18c3c5f2d3c889489a2c7157e172b40b76)), refs [#212](https://github.com/rshade/finfocus-action/issues/212)
+* **forecast:** delegate include-forecast to finfocus cost forecast ([#221](https://github.com/rshade/finfocus-action/issues/221)) ([11e64ff](https://github.com/rshade/finfocus-action/commit/11e64ff8be01811d58ea1c29c78b57a1c867503d)), refs [#151](https://github.com/rshade/finfocus-action/issues/151)
+* **guardrails:** add bypass-label override with recorded marker ([#220](https://github.com/rshade/finfocus-action/issues/220)) ([08c99b2](https://github.com/rshade/finfocus-action/commit/08c99b2f5275a77ed18bec9e07d21927bd46fe14)), refs [#139](https://github.com/rshade/finfocus-action/issues/139)
+* **report:** add scheduled drift report to step summary and tracking issue ([#223](https://github.com/rshade/finfocus-action/issues/223)) ([059ab44](https://github.com/rshade/finfocus-action/commit/059ab44e9c661c6532ab4d9474834570623ea976)), refs [#153](https://github.com/rshade/finfocus-action/issues/153)
+* **sustainability:** compute carbon diff from beforeSustainability ([#219](https://github.com/rshade/finfocus-action/issues/219)) ([188366d](https://github.com/rshade/finfocus-action/commit/188366d1395d81390f6ac07e6316df40808c8f1f)), refs [#194](https://github.com/rshade/finfocus-action/issues/194)
+
+
+### Fixed
+
+* **guardrails:** handle beforeError in fail-on-cost-increase ([#217](https://github.com/rshade/finfocus-action/issues/217)) ([8abd3e8](https://github.com/rshade/finfocus-action/commit/8abd3e8f7f298645ec52b895a4637c2b03746610)), refs [#209](https://github.com/rshade/finfocus-action/issues/209)
+* **install:** authenticate GitHub release lookups and plugin installs ([#214](https://github.com/rshade/finfocus-action/issues/214)) ([5fbf550](https://github.com/rshade/finfocus-action/commit/5fbf550aaa205ae59022f5267f5a2c2ef482991d)), refs [#211](https://github.com/rshade/finfocus-action/issues/211)
+* **sustainability:** include unchanged stack resources in carbon total ([#216](https://github.com/rshade/finfocus-action/issues/216)) ([857c167](https://github.com/rshade/finfocus-action/commit/857c167d9ca27604dc06a8d286fcd98585fa2520)), refs [#206](https://github.com/rshade/finfocus-action/issues/206)
+
+## [3.3.0](https://github.com/rshade/finfocus-action/compare/v3.2.0...v3.3.0) (2026-12-21)
+
+
+### Added
+
+* **comment:** show support-lifecycle warnings in the PR comment ([#213](https://github.com/rshade/finfocus-action/issues/213)) ([a90ccb4](https://github.com/rshade/finfocus-action/commit/a90ccb4872db24b4f40be49e5bf03297f30ad426)), refs [#179](https://github.com/rshade/finfocus-action/issues/179)
+
+
+### Fixed
+
+* apply behavior-on-error to errors, never to guardrails ([#193](https://github.com/rshade/finfocus-action/issues/193)) ([29cf635](https://github.com/rshade/finfocus-action/commit/29cf6359dd5c38703f4e23d6da1d2a047710f73e))
+
+
+### Documentation
+
+* **readme:** link the finfocus.dev docs page ([#189](https://github.com/rshade/finfocus-action/issues/189)) ([3999ec5](https://github.com/rshade/finfocus-action/commit/3999ec5a901060b204849bd4f1886b6732339a24))
+
+## [3.2.0](https://github.com/rshade/finfocus-action/compare/v3.1.1...v3.2.0) (2026-12-07)
+
+
+### Added
+
+* add comment-tag to give a job its own PR comment ([#181](https://github.com/rshade/finfocus-action/issues/181)) ([772df96](https://github.com/rshade/finfocus-action/commit/772df963f0dd63937de1a546c137c45dd62725fe))
+* show plugin budgets in the PR comment when budget-amount is unset ([#188](https://github.com/rshade/finfocus-action/issues/188)) ([121b5cb](https://github.com/rshade/finfocus-action/commit/121b5cb2f9af380710400fcc2693a7ed3d3d2fd9)), closes [#187](https://github.com/rshade/finfocus-action/issues/187)
+
+
+### Documentation
+
+* add the FinFocus logo to the README ([#186](https://github.com/rshade/finfocus-action/issues/186)) ([8d451d2](https://github.com/rshade/finfocus-action/commit/8d451d20c58d65c65242ef28dffe518437d18c83))
+* **push:** pin aws-public v0.3.1 in the daily cost push guide ([#182](https://github.com/rshade/finfocus-action/issues/182)) ([d12df0e](https://github.com/rshade/finfocus-action/commit/d12df0ef128db0ced21092998773e83ba46db3a3))
+
+## [3.1.1](https://github.com/rshade/finfocus-action/compare/v3.1.0...v3.1.1) (2026-12-04)
+
+
+### Fixed
+
+* show the Pulumi stack total as the projected monthly cost ([#180](https://github.com/rshade/finfocus-action/issues/180)) ([0396032](https://github.com/rshade/finfocus-action/commit/0396032c24acdb0eae6a71b4cfe27a857fe3ac89))
+
+
+### Documentation
+
+* **claude:** say finfocus reads the stack version twice ([#178](https://github.com/rshade/finfocus-action/issues/178)) ([913c1b1](https://github.com/rshade/finfocus-action/commit/913c1b141b07c15ca2bf636770192f0df945dbf2))
+* **push:** add a daily cost push guide and correct the pulumi CLI requirement ([#176](https://github.com/rshade/finfocus-action/issues/176)) ([7ccc29d](https://github.com/rshade/finfocus-action/commit/7ccc29d58c2da73c6bc130b4921346e7336ddf49))
+
+## [3.1.0](https://github.com/rshade/finfocus-action/compare/v3.0.0...v3.1.0) (2026-12-02)
+
+
+### Added
+
+* **push:** publish deployed stack costs to Pulumi Cloud with push-costs ([#175](https://github.com/rshade/finfocus-action/issues/175)) ([3acb1ed](https://github.com/rshade/finfocus-action/commit/3acb1ed176b7f6c532b145710a0e3b76a2f65fb7)), closes [#163](https://github.com/rshade/finfocus-action/issues/163)
+* **terraform:** price Terraform and OpenTofu plans with terraform-plan-json ([#172](https://github.com/rshade/finfocus-action/issues/172)) ([647d850](https://github.com/rshade/finfocus-action/commit/647d850a66d0fd64c0cb7beefbcce715a66e2505)), closes [#150](https://github.com/rshade/finfocus-action/issues/150)
+
+
+### Fixed
+
+* **budget:** default to one 100% alert so the budget gate fails only over budget ([#171](https://github.com/rshade/finfocus-action/issues/171)) ([4e9675b](https://github.com/rshade/finfocus-action/commit/4e9675b5fdcc01311fb1597f622775460b89f2ac)), closes [#155](https://github.com/rshade/finfocus-action/issues/155)
+* **terraform-state:** keep state out of debug logs and gate on the state file ([#170](https://github.com/rshade/finfocus-action/issues/170)) ([e924151](https://github.com/rshade/finfocus-action/commit/e924151042f844a4ec5a7a539e3f95a24cb75cdd)), closes [#148](https://github.com/rshade/finfocus-action/issues/148)
+
+## [3.0.0](https://github.com/rshade/finfocus-action/compare/v2.1.1...v3.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* require finfocus v0.5.0 and configure only the scorer plugin ([#167](https://github.com/rshade/finfocus-action/issues/167))
+
+### Added
+
+* require finfocus v0.5.0 and configure only the scorer plugin ([#167](https://github.com/rshade/finfocus-action/issues/167)) ([721e63e](https://github.com/rshade/finfocus-action/commit/721e63e900e0b7ab7272829d0d41148883800144))
+
+## [2.1.1](https://github.com/rshade/finfocus-action/compare/v2.1.0...v2.1.1) (2026-12-02)
+
+
+### Fixed
+
+* **analyzer:** install pulumi-language-finfocus for Pulumi 3.270+ ([#166](https://github.com/rshade/finfocus-action/issues/166)) ([7122257](https://github.com/rshade/finfocus-action/commit/7122257d6659011c7408f5a612764a92866c2776))
+* **scoring:** use the scorer plugin on finfocus v0.5+ ([#165](https://github.com/rshade/finfocus-action/issues/165)) ([5162b30](https://github.com/rshade/finfocus-action/commit/5162b306d290849bf25d94f20d9f4299a42088da)), closes [#149](https://github.com/rshade/finfocus-action/issues/149)
+
+
+### Documentation
+
+* fix registry plugin names in setup examples ([#147](https://github.com/rshade/finfocus-action/issues/147)) ([f0d78ff](https://github.com/rshade/finfocus-action/commit/f0d78fff275e8b272f550d350b191f97e60c4882))
+* sync roadmap with shipped releases and refresh CONTEXT.md bound… ([#143](https://github.com/rshade/finfocus-action/issues/143)) ([c00ad83](https://github.com/rshade/finfocus-action/commit/c00ad839581f62e59fd0e91ab67621e1a5eb184e))
+* track finfocus v0.5.x catch-up issues and correct CLAUDE.md ([#154](https://github.com/rshade/finfocus-action/issues/154)) ([4d5c10a](https://github.com/rshade/finfocus-action/commit/4d5c10a046878c82f328b123d27543a8908d7df0))
+
 ## [2.1.0](https://github.com/rshade/finfocus-action/compare/v2.0.0...v2.1.0) (2026-10-22)
 
 

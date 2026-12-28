@@ -1,3 +1,4 @@
+import * as core from '@actions/core';
 import * as exec from '@actions/exec';
 import * as fs from 'fs';
 import { Analyzer } from '../../src/analyze.js';
@@ -63,8 +64,19 @@ describe('finfocus v0.4 command shapes', () => {
     expect(() => clusterArgs({ clusterGroupBy: 'service' })).toThrow('Invalid cluster-group-by');
   });
 
+  const pulumiPlan = { kind: 'pulumi-plan', flag: '--pulumi-json', path: 'plan.json' } as const;
+
+  it('passes the Terraform plan to cost recommendations', () => {
+    expect(
+      recommendationArgs(
+        { kind: 'terraform-plan', flag: '--terraform-plan', path: 'tfplan.json' },
+        {},
+      ).slice(0, 4),
+    ).toEqual(['cost', 'recommendations', '--terraform-plan', 'tfplan.json']);
+  });
+
   it('passes --no-scoring unless Jev scoring is enabled, and hides dismissals by default', () => {
-    expect(recommendationArgs('plan.json', {})).toEqual([
+    expect(recommendationArgs(pulumiPlan, {})).toEqual([
       'cost',
       'recommendations',
       '--pulumi-json',
@@ -73,10 +85,10 @@ describe('finfocus v0.4 command shapes', () => {
       'json',
       '--no-scoring',
     ]);
-    expect(recommendationArgs('plan.json', { enableJevScoring: true })).not.toContain(
+    expect(recommendationArgs(pulumiPlan, { enableJevScoring: true })).not.toContain(
       '--no-scoring',
     );
-    expect(recommendationArgs('plan.json', { includeDismissedRecommendations: true })).toContain(
+    expect(recommendationArgs(pulumiPlan, { includeDismissedRecommendations: true })).toContain(
       '--include-dismissed',
     );
   });
@@ -269,6 +281,49 @@ describe('Analyzer v0.4 calls', () => {
     const args = (exec.getExecOutput as jest.Mock).mock.calls[0][1] as string[];
     expect(args).toContain('--no-scoring');
     expect(args).not.toContain('--include-dismissed');
+    expect(core.warning).not.toHaveBeenCalled();
+  });
+
+  it('runs recommendations on a Terraform plan with --terraform-plan', async () => {
+    (fs.existsSync as jest.Mock).mockReturnValue(true);
+    (fs.statSync as jest.Mock).mockReturnValue({ size: 10 });
+    (fs.readFileSync as jest.Mock).mockReturnValue('{}');
+    (exec.getExecOutput as jest.Mock).mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({ finfocus: { summary: baseSummary, recommendations: [] } }),
+      stderr: '',
+    });
+
+    await analyzer.runRecommendations('plan.json', { terraformPlanJsonPath: 'tfplan.json' });
+
+    const args = (exec.getExecOutput as jest.Mock).mock.calls[0][1] as string[];
+    expect(args.slice(0, 4)).toEqual([
+      'cost',
+      'recommendations',
+      '--terraform-plan',
+      'tfplan.json',
+    ]);
+    expect(args).not.toContain('--pulumi-json');
+  });
+
+  it('raises the CLI scoring warnings when nothing was scored', async () => {
+    (fs.existsSync as jest.Mock).mockReturnValue(true);
+    const notFound = 'scoring plugin "jev" not found; recommendations are unscored';
+    (exec.getExecOutput as jest.Mock).mockResolvedValue({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        finfocus: {
+          summary: baseSummary,
+          recommendations: [],
+          scoring: { scorer: 'jev', requested: 2, scored: 0, unscored: 2, warnings: [notFound] },
+        },
+      }),
+      stderr: '',
+    });
+
+    await analyzer.runRecommendations('plan.json', { enableJevScoring: true });
+
+    expect(core.warning).toHaveBeenCalledWith(`finfocus scoring: ${notFound}`);
   });
 });
 
@@ -289,10 +344,8 @@ describe('comment sections for v0.4 features', () => {
   };
 
   it('shows decline reasons, cluster rows, scores, and the state-only summary', () => {
-    const body = formatCommentBody(
-      report,
-      undefined,
-      {
+    const body = formatCommentBody(report, undefined, {
+      recommendations: {
         summary: { total_count: 1, total_savings: 4, currency: 'USD', count_by_action_type: {} },
         scoring: { scorer: 'jev', requested: 1, scored: 1 },
         recommendations: [
@@ -306,11 +359,7 @@ describe('comment sections for v0.4 features', () => {
           },
         ],
       },
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      {
+      cluster: {
         mode: 'run-rate',
         period: 'monthly',
         currency: 'USD',
@@ -321,7 +370,7 @@ describe('comment sections for v0.4 features', () => {
         incomplete: false,
         groups: [{ key: 'payments', cpu_cost: 10, mem_cost: 30, total_cost: 40, rows: 2 }],
       },
-      {
+      stateOnly: {
         summary: {
           totalActualMTD: 3,
           projectedMonthly: 12,
@@ -330,7 +379,7 @@ describe('comment sections for v0.4 features', () => {
           currency: 'USD',
         },
       },
-    );
+    });
 
     expect(body).toContain('Plugin declines');
     expect(body).toContain('declined by kubernetes: no metrics');
@@ -347,5 +396,53 @@ describe('comment sections for v0.4 features', () => {
     expect(parseDismissals('[{"id":"rec-1","reason":"inaccurate"}]')).toEqual([
       { id: 'rec-1', reason: 'inaccurate', note: undefined },
     ]);
+  });
+});
+
+describe('a recommendation without estimated_savings', () => {
+  // finfocus omits estimated_savings when it is zero, as aws-public does for
+  // "Upgrade from m5.large to m6i.large ... at same or lower cost".
+  const zeroSavings = {
+    resource_id: 'aws_instance.web',
+    action_type: 'RECOMMENDATION_ACTION_TYPE_MODIFY',
+    description: 'Upgrade from m5.large to m6i.large for better performance at same or lower cost',
+    currency: 'USD',
+    status: 'Active',
+    id: 'rec-upgrade',
+  };
+  const graviton = {
+    resource_id: 'aws_instance.web',
+    action_type: 'RECOMMENDATION_ACTION_TYPE_MODIFY',
+    description: 'Migrate from m5.large to m6g.large (Graviton) for ~20% cost savings',
+    estimated_savings: 13.87,
+    currency: 'USD',
+    status: 'Active',
+    id: 'rec-graviton',
+  };
+  const recommendationsReport = {
+    summary: { ...baseSummary, total_count: 2, total_savings: 13.87 },
+    recommendations: [zeroSavings, graviton],
+  } as RecommendationsReport;
+
+  it('writes the comment with a dash for the missing savings', () => {
+    const body = formatCommentBody(
+      { summary: { totalMonthly: 70.08, totalHourly: 0.1, currency: 'USD' }, resources: [] },
+      undefined,
+      { recommendations: recommendationsReport },
+    );
+    expect(body).toContain(`| ${zeroSavings.description} | — |`);
+    expect(body).toContain(`| ${graviton.description} | 13.87 USD |`);
+    expect(body).not.toContain('NaN');
+  });
+
+  it('counts it as zero when dismissals change the total', () => {
+    const filtered = hideDismissedRecommendations(
+      {
+        ...recommendationsReport,
+        recommendations: [zeroSavings, graviton, { ...graviton, id: 'gone', status: 'Dismissed' }],
+      },
+      {},
+    );
+    expect(filtered.summary.total_savings).toBe(13.87);
   });
 });

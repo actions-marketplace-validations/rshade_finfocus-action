@@ -5,9 +5,15 @@ export interface ActionConfiguration {
   installPlugins: string[];
   behaviorOnError: 'fail' | 'warn' | 'silent';
   postComment: boolean;
+  /** Tag that gives this job its own PR comment; undefined uses the shared comment. */
+  commentTag?: string;
   threshold: string | null;
   /** Fail the job when finfocus reports a budget breach (exit code 10). */
   failOnBudgetBreach?: boolean;
+  /** PR label name that bypasses fail-on-* policy gates when applied by an authorized human actor. */
+  bypassLabel?: string;
+  /** Minimum repository permission required for the actor who applied bypass-label. */
+  bypassMinPermission?: 'triage' | 'write' | 'maintain' | 'admin';
   analyzerMode: boolean;
   detailedComment: boolean;
   includeRecommendations: boolean;
@@ -19,6 +25,16 @@ export interface ActionConfiguration {
   actualCostsGroupBy: string;
   /** Path to a Terraform state file for cost projected (mutually exclusive with the Pulumi plan) */
   terraformStatePath?: string;
+  /** Path to `terraform show -json` (or `tofu show -json`) output for a saved plan */
+  terraformPlanJsonPath?: string;
+  /** Run `finfocus cost push` for the deployed Pulumi Cloud stack instead of analyzing a plan */
+  pushCosts?: boolean;
+  /** Pass `--dry-run` to `finfocus cost push`: report the tags without writing them */
+  pushDryRun?: boolean;
+  /** Stack for `finfocus cost push --stack`; empty uses the selected stack */
+  pulumiStack?: string;
+  /** Directory `finfocus cost push` runs in; it must hold the Pulumi project */
+  pulumiProjectDir?: string;
   includeSustainability: boolean;
   utilizationRate: string;
   sustainabilityEquivalents: boolean;
@@ -27,6 +43,8 @@ export interface ActionConfiguration {
   budgetCurrency?: string;
   budgetPeriod?: string;
   budgetAlerts?: string;
+  /** Which total fail-on-budget-breach compares budgets against: plan (default) or stack. */
+  budgetScope?: BudgetScope;
   estimateSpec?: string;
   /** Opt-in `finfocus cost cluster` (v0.4.0+). Needs the kubernetes plugin and a kubeconfig. */
   includeClusterCosts?: boolean;
@@ -36,7 +54,10 @@ export interface ActionConfiguration {
   clusterContext?: string;
   /** Comma-separated `key=value` pairs passed as repeatable `--selector`. */
   clusterSelector?: string;
-  /** Opt-in Jev scoring. Writes `scoring.enabled` and `scoring.plugin: jev`. Needs TYPESAFE_API_KEY. */
+  /**
+   * Opt-in recommendation scoring with the scorer plugin (finfocus v0.5.0+, SCORER_API_KEY).
+   * Writes `scoring.enabled` and `scoring.plugin: scorer`. Off on older finfocus releases.
+   */
   enableJevScoring?: boolean;
   /** Pass `cost recommendations --include-dismissed`. Default false, so dismissals stay out of the comment. */
   includeDismissedRecommendations?: boolean;
@@ -68,15 +89,73 @@ export interface ActionConfiguration {
   outputFormat?: 'json' | 'ndjson';
   includeForecast?: boolean;
   forecastMonths?: number;
+  /** Monthly growth rate fraction passed to `finfocus cost forecast --growth-rate`. */
+  forecastGrowthRate?: number;
+  /** @deprecated Ignored; plugins determine growth type. */
   growthModel?: 'linear' | 'exponential' | 'average';
-  /** Filled after analysis. Absent growth history uses rate 0. */
+  /** Days ahead to show support lifecycle changes in the PR comment. */
+  lifecycleWarningDays?: number;
+  /** Opt-in `finfocus cost anomalies` section (finfocus v0.5.4+). */
+  includeAnomalies?: boolean;
+  /** Backfill a fresh run-scoped daily cost store via `cost history collect-daily` (finfocus v0.5.5+). */
+  anomalyDailyBackfill?: boolean;
+  /** Write a scheduled/push/workflow_dispatch drift report to step summary and optional tracking issue. */
+  driftReport?: boolean;
+  /** Key naming the drift report tracking issue; defaults to pulumi-stack, state URN stack, or 'default'. */
+  driftReportKey?: string;
+  /** Label applied to the drift report tracking issue. */
+  driftReportLabel?: string;
+  /** Upsert one open tracking issue for the drift report (true/false). */
+  driftReportIssue?: boolean;
+  /** Filled after analysis. */
   forecast?: {
+    source: 'cli' | 'fallback';
     months: number;
     model: 'linear' | 'exponential' | 'average';
     growthRate: number;
     projected: number;
+    currency?: string;
+    points?: ForecastPoint[];
+    series?: ForecastSeries[];
+    warnings?: string[];
+    budget?: ForecastBudget;
+    fallbackReason?: string;
+    cliModel?: string;
   };
 }
+
+export interface ForecastPoint {
+  time: string;
+  value: number;
+}
+
+export interface ForecastSeries {
+  name: string;
+  points: ForecastPoint[];
+}
+
+export interface ForecastBudget {
+  limit?: number;
+  amount?: number;
+  currency?: string;
+  period?: string;
+  exceeded?: boolean;
+  exceededAt?: string;
+  [key: string]: unknown;
+}
+
+export interface ForecastDocument {
+  currency: string;
+  months: number;
+  model?: string;
+  modelOrder?: number[];
+  confidence?: number;
+  budget?: ForecastBudget;
+  series: ForecastSeries[];
+  warnings?: string[];
+}
+
+export type BudgetScope = 'plan' | 'stack';
 
 export interface BudgetAlert {
   threshold: number;
@@ -95,6 +174,10 @@ export interface BudgetStatus {
   amount?: number;
   currency?: string;
   period?: string;
+  /** Where the limit came from, for example "from plugin: cloudzero". Unset for budget-amount. */
+  source?: string;
+  /** Health the plugin reported for its budget, for example OK or CRITICAL. */
+  health?: string;
   spent?: number;
   remaining?: number;
   percentUsed?: number;
@@ -103,6 +186,19 @@ export interface BudgetStatus {
     type: string;
     triggered: boolean;
   }>;
+}
+
+/** One budget from `finfocus overview --output json` `budgets`: a plugin's budget or the config fallback. */
+export interface VendorBudget {
+  budgetID: string;
+  budgetName: string;
+  provider: string;
+  health: string;
+  utilization: number;
+  forecasted: number;
+  currency: string;
+  limit: number;
+  currentSpend: number;
 }
 
 export interface ActualCostItem {
@@ -129,6 +225,34 @@ export interface FinfocusSustainabilityData {
   carbon_footprint: FinfocusSustainabilityMetric;
 }
 
+export type SupportPhase =
+  | 'SUPPORT_PHASE_UNSPECIFIED'
+  | 'SUPPORT_PHASE_STANDARD'
+  | 'SUPPORT_PHASE_EXTENDED'
+  | 'SUPPORT_PHASE_END_OF_LIFE';
+
+export interface ISupportPhaseWindow {
+  phase: SupportPhase;
+  start?: string;
+  end?: string;
+  /** Whole-resource monthly price in this phase, in the resource currency. */
+  monthlyCost?: number;
+}
+
+export interface ISupportLifecycle {
+  product?: string;
+  version?: string;
+  currentPhase?: SupportPhase;
+  phases?: ISupportPhaseWindow[];
+  asOf?: string;
+}
+
+export interface FinfocusResourceError {
+  code?: string;
+  message: string;
+  resourceType?: string;
+}
+
 export interface FinfocusResource {
   resourceType: string;
   resourceId: string;
@@ -137,6 +261,12 @@ export interface FinfocusResource {
   monthly: number;
   hourly: number;
   notes?: string;
+  /** Error pricing this resource (after/current side). */
+  error?: FinfocusResourceError;
+  /** Error pricing the old side of an `update` or `delete` resource (finfocus#2607). */
+  beforeError?: FinfocusResourceError;
+  /** finfocus plan operation for a Terraform plan: create, update, delete, replace, or same */
+  operation?: string;
   /** Pulumi plan op joined by resource urn. Set only for comment display. */
   change?: string;
   /** Pulumi plan tags joined by resource urn. Set only for comment display. */
@@ -145,6 +275,9 @@ export interface FinfocusResource {
   startDate?: string;
   endDate?: string;
   sustainability?: FinfocusSustainabilityData;
+  supportLifecycle?: ISupportLifecycle;
+  /** Before-side sustainability metrics for `update` or `delete` resources (finfocus v0.5.16+, #2492). */
+  beforeSustainability?: Record<string, FinfocusSustainabilityMetric>;
 }
 
 export interface EquivalencyMetrics {
@@ -198,9 +331,29 @@ export function isV041Diff(diff: any): diff is FinfocusReportDiff {
   return diff && typeof diff === 'object' && 'totalDelta' in diff;
 }
 
+/**
+ * finfocus v0.5.3+ Pulumi stack total: the whole stack after the change,
+ * unchanged deployed resources included. When `complete` is false the state
+ * was not read and the total equals the plan total.
+ */
+export interface FinfocusReportStack {
+  totalMonthly: number;
+  currency?: string;
+  resources?: number;
+  complete: boolean;
+  incompleteReason?: string;
+  omittedUnchanged?: number;
+  /** Unchanged deployed resources, priced; listed only when `complete`. */
+  unchanged?: FinfocusResource[];
+  /** Unchanged deployed resources finfocus could not price. */
+  errors?: FinfocusReportError[] | null;
+}
+
 export interface FinfocusReport {
   summary: FinfocusSummary;
   resources?: FinfocusResource[];
+  stack?: FinfocusReportStack;
+  emptyPlan?: boolean;
   // New fields for v0.4.1
   errors?: FinfocusReportError[] | null;
   diff?:
@@ -243,12 +396,24 @@ export interface IAnalyzer {
   runEstimate(config: ActionConfiguration): Promise<EstimateReport | undefined>;
   runCluster(config: ActionConfiguration): Promise<ClusterReport>;
   runStateOnly(config: ActionConfiguration): Promise<StateOnlyReport>;
+  runForecast(
+    planPath: string,
+    config: ActionConfiguration,
+    version: string,
+  ): Promise<ForecastDocument>;
+  runAnomalies(
+    config: ActionConfiguration,
+    installedVersion?: string,
+  ): Promise<AnomalyReport | undefined>;
   applyRecommendationLifecycle(
     planPath: string | undefined,
     config: ActionConfiguration,
   ): Promise<void>;
   setupAnalyzerMode(config?: ActionConfiguration): Promise<void>;
-  calculateSustainabilityMetrics(report: FinfocusReport): {
+  calculateSustainabilityMetrics(
+    report: FinfocusReport,
+    supportsBefore?: boolean,
+  ): {
     totalCO2e: number;
     totalCO2eDiff?: number;
     carbonIntensity: number;
@@ -290,7 +455,8 @@ export interface Recommendation {
   resource_id: string;
   action_type: string;
   description: string;
-  estimated_savings: number;
+  /** Monthly savings. finfocus omits the field when the savings are zero. */
+  estimated_savings?: number;
   currency: string;
   /** finfocus recommendation id, used by dismiss and snooze. */
   id?: string;
@@ -383,19 +549,92 @@ export interface EstimateReport {
   deltas: EstimateDelta[];
 }
 
+/**
+ * One anomaly row from `finfocus cost anomalies --output json` (finfocus v0.5.4+).
+ * `percentDrift` is omitted by v0.5.5+ for some `robust-median` rows (e.g. baseline 0);
+ * `baselineWindow` exists from v0.5.5+.
+ */
+export interface Anomaly {
+  resource: string;
+  type: string;
+  period: string;
+  baseline: number;
+  observed: number;
+  deviation: number;
+  percentDrift?: number;
+  severity: string;
+  method: string;
+  currency: string;
+  baselineWindow?: string;
+}
+
+/**
+ * JSON output of `finfocus cost anomalies --output json` (finfocus v0.5.4+).
+ */
+export interface AnomalyReport {
+  considered: number;
+  anomalies: Anomaly[];
+}
+
+/**
+ * Optional report sections rendered inside a PR comment body.
+ */
+export interface CommentSections {
+  recommendations?: RecommendationsReport;
+  actualCosts?: ActualCostReport;
+  sustainability?: SustainabilityReport;
+  budget?: BudgetStatus;
+  estimate?: EstimateReport;
+  cluster?: ClusterReport;
+  stateOnly?: StateOnlyReport;
+  anomalies?: AnomalyReport;
+  bypassBanner?: string;
+}
+
+export interface GateFailure {
+  gate: 'fail-on-cost-increase' | 'fail-on-budget-breach' | 'fail-on-carbon-increase';
+  threshold: string;
+  observed: string;
+  message: string;
+}
+
 export interface ICommenter {
   upsertComment(
     report: FinfocusReport,
     token: string,
     config?: ActionConfiguration,
-    recommendationsReport?: RecommendationsReport,
-    actualCostReport?: ActualCostReport,
-    sustainabilityReport?: SustainabilityReport,
-    budgetStatus?: BudgetStatus,
-    estimateReport?: EstimateReport,
-    clusterReport?: ClusterReport,
-    stateOnlyReport?: StateOnlyReport,
+    sections?: CommentSections,
   ): Promise<void>;
+}
+
+/**
+ * Header metadata for a scheduled/push/workflow_dispatch drift report,
+ * built solely from the current run's `github.context`.
+ */
+export interface DriftReportMeta {
+  key: string;
+  stack?: string;
+  sha: string;
+  runUrl: string;
+  runTime: string;
+  /** Set when finfocus < v0.5.4 prevented running cost anomalies. */
+  anomaliesUnavailableReason?: string;
+}
+
+export interface DriftIssueResult {
+  number: number;
+  url: string;
+  created: boolean;
+}
+
+export interface IIssueReporter {
+  upsertIssue(
+    report: FinfocusReport,
+    token: string,
+    meta: DriftReportMeta,
+    config?: ActionConfiguration,
+    sections?: CommentSections,
+  ): Promise<DriftIssueResult | undefined>;
 }
 
 /**
@@ -432,10 +671,39 @@ export interface FinfocusErrorEnvelope {
 export interface BudgetThresholdResult {
   /** Whether the threshold check passed */
   passed: boolean;
+  /** A warning was emitted because the threshold could not be evaluated. */
+  skipped?: boolean;
   /** Severity level if threshold was breached */
   severity: 'none' | 'warning' | 'critical' | 'exceeded';
   /** The exit code returned by finfocus (if exit code method used) */
   exitCode?: number;
   /** Human-readable message for the result */
   message: string;
+  /** finfocus output that explains a breach (its BUDGET STATUS block) */
+  details?: string;
+}
+
+/** One tag or annotation `finfocus cost push` wrote, removed, skipped, or failed to write. */
+export interface CostPushOutcome {
+  target: string;
+  kind: string;
+  /** written, removed, already_absent, skipped (dry run), or failed */
+  status: string;
+  value?: string;
+  sizeBytes?: number;
+  reason?: string;
+}
+
+/** The `finfocus cost push --output json` result (finfocus v0.5.12). */
+export interface CostPushResult {
+  stack: string;
+  stackUpdateVersion: number;
+  dryRun: boolean;
+  usageProfile?: string;
+  currency: string;
+  annotationBytes: number;
+  projectedCoverage: { priced: number; unpriced: number };
+  actualCoverage: { priced: number; unpriced: number };
+  tags?: Record<string, string>;
+  outcomes: CostPushOutcome[];
 }
